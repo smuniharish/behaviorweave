@@ -1,11 +1,22 @@
 # Changelog
 
+## Unreleased
+
+- Add live PyPI download statistics to the README and documentation home.
+
+## [1.1.1]
+
+- Upgrade the agxai integration to agxai 2's typed request models and immutable records.
+- Simplify internal-flow diagrams while preserving documented integration and policy contracts.
+- Document optional upstream Agent Skills and correct the security and examples guides.
+- Refresh the dependency lock and documentation build requirements.
+- Remove automated release publishing; releases remain maintainer-controlled.
+
 ## [1.1.0]
 
 - Async engine processing, storage, patterns, audit sinks, and lifecycle.
 - ABC extension contracts for custom state stores, patterns, and audit sinks.
-- agxai 2 integration with every runtime setting and capability injectable; audit records use
-  agxai's typed, immutable request models.
+- agxai integration with every runtime setting and capability injectable.
 - `AgxaiAuditSink` records intervention evidence and decisions in the active run.
 - `BehaviorWeaveObservability` evaluates captured events while preserving the exporter.
 - `LangGraphBehaviorStateStore` reuses a host application's BaseStore and namespace.
