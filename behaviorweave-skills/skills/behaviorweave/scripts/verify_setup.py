@@ -17,10 +17,10 @@ from importlib import metadata
 from typing import Any, TypedDict
 
 REQUIRED = {
-    "langchain": ((1, 4, 9), (2,)),
-    "langchain-core": ((1, 7, 6), (2,)),
-    "langgraph": ((1, 2, 20), (2,)),
-    "agxai": ((1, 0, 2), (2,)),
+    "langchain": ((1, 5, 2), (2,)),
+    "langchain-core": ((1, 8, 5), (2,)),
+    "langgraph": ((1, 2, 24), (2,)),
+    "agxai": ((2, 0, 1), (3,)),
 }
 OPTIONAL = ("langchain-openai", "deepagents", "langgraph-swarm", "mcp", "opentelemetry-api")
 

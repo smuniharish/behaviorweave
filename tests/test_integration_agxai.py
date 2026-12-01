@@ -568,8 +568,8 @@ async def test_audit_sink_records_interventions_in_the_current_run(runtime: XAIR
     assert evidence.metadata["source"] == "behaviorweave"
     assert evidence.metadata["pattern"] == "repeated_tool_call"
     assert decision.selected_action == "nudge"
-    assert decision.evidence_ids == [evidence.id]
-    assert decision.policy_references == ["reuse"]
+    assert decision.evidence_ids == (evidence.id,)
+    assert decision.policy_references == ("reuse",)
     assert [(f.name, f.value) for f in decision.factors] == [("count", 2), ("threshold", 2)]
 
     # Outside a run of the runtime, decisions are not recorded.
@@ -607,7 +607,7 @@ async def test_audit_sink_records_decisions_without_explanations(runtime: XAIRun
     (run,) = runs
 
     first, second = run.decisions
-    assert (first.selected_action, first.factors, first.policy_references) == ("warning", [], [])
+    assert (first.selected_action, first.factors, first.policy_references) == ("warning", (), ())
     assert "pattern" not in run.evidence[0].metadata
     assert run.evidence[0].content_reference is None
     assert [(f.name, f.value) for f in second.factors] == [("count", 3)]

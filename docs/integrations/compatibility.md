@@ -3,10 +3,10 @@
 | Component | Supported range |
 | --- | --- |
 | Python | 3.12 through 3.15 |
-| LangChain | >=1.4.9,<2 |
-| langchain-core | >=1.7.6,<2 |
-| LangGraph | >=1.2.20,<2 |
-| agxai | >=1.0.2,<2 |
+| LangChain | >=1.5.2,<2 |
+| langchain-core | >=1.8.5,<2 |
+| LangGraph | >=1.2.24,<2 |
+| agxai | >=2.0.1,<3 |
 
 These are installed with BehaviorWeave. Framework imports happen only in integrations,
 so importing the core does not import the frameworks.
