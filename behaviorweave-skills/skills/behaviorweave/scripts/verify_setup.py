@@ -62,7 +62,10 @@ def check_environment() -> bool:
     version = installed("behaviorweave")
     if version is None:
         return report(False, "behaviorweave is not installed: pip install behaviorweave")
-    report(release(version)[:1] == (1,), f"behaviorweave {version} (1.x expected by this skill)")
+    report(
+        (1, 2) <= release(version) < (2,),
+        f"behaviorweave {version} (>=1.2,<2 required by this skill)",
+    )
     for distribution, (lowest, below) in REQUIRED.items():
         found = installed(distribution)
         report(

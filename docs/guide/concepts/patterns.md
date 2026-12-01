@@ -36,8 +36,21 @@ as a retry, so retry signals from adapters and outcome events combine into one s
 earlier while differing from the previous one. `A, B, A` is one transition back; `A, B, A, B`
 is two. Any other event resets the count to 0.
 
-**Frequency.** The count never resets: it is the number of times an identity has occurred in
-the scope, tracked separately per identity and event type.
+**Frequency.** The count is the number of times an identity has occurred in the scope,
+tracked separately per identity and event type. It never resets on its own, but its memory is
+bounded: see [Frequency retention](#frequency-retention).
+
+**Sliding window.** The count is the number of matching events inside a moving window of
+time, of events, or both. Events leave the window as it moves, so the count goes down as
+well as up. See [Time-based patterns](#time-based-patterns).
+
+**Inactivity.** The count is the number of full timeout periods since the scope last made
+progress. See [Time-based patterns](#time-based-patterns).
+
+These are different questions. "Three failures in a row" is a streak, "three failures in
+total" is a frequency, "three failures in the last five minutes" is a time window, "three
+failures among the last ten outcomes" is an event window, and "nothing has succeeded for ten
+minutes" is inactivity.
 
 ```python
 from behaviorweave import (
@@ -71,6 +84,131 @@ kinds = [
 ]
 print(kinds)  # ['noop', 'noop', 'noop', 'warning']
 ```
+
+## Frequency retention
+
+A frequency pattern keeps one counter per identity, and tool-call identities include the
+argument fingerprint, so a long-lived scope with high-cardinality arguments would otherwise
+grow without limit. [`FrequencyPattern`](../../api/index.md#behaviorweave.FrequencyPattern)
+therefore keeps at most `max_identities` identities per scope (256 by default; `None` removes
+the limit). When a new identity would exceed the limit, the least recently seen identity is
+evicted; if it occurs again, it starts counting from 1. Set `expire_after` to also forget an
+identity after a period without occurrences, measured in event time; a later occurrence
+starts again at 1.
+
+```python
+from datetime import UTC, datetime, timedelta
+
+from behaviorweave import FrequencyPattern
+
+calls = FrequencyPattern(
+    "calls",
+    frozenset({EventType.TOOL_CALL}),
+    max_identities=1000,
+    expire_after=timedelta(hours=1),
+)
+```
+
+Choose the limit above the number of distinct identities a policy must remember at once:
+eviction and expiry reset an identity's count, which can delay a policy on that identity.
+The built-in `event_frequency` pattern uses the defaults. Retention is enforced inside the
+same atomic store update as the count, so it behaves identically on every backend, and
+releasing a scope with `expire_scope` removes everything at once.
+
+## Time-based patterns
+
+[`SlidingWindowPattern`](../../api/index.md#behaviorweave.SlidingWindowPattern) counts
+*hits* in a window: events of the configured types whose outcome is in `outcomes` (every
+event when `outcomes` is empty). Set `duration` for a time window, `size` for the last *n*
+events, or both. This one escalates on three failures within five minutes:
+
+```python
+from behaviorweave import Outcome, SlidingWindowPattern
+
+T0 = datetime(2026, 1, 5, 9, 0, tzinfo=UTC)
+burst = SlidingWindowPattern(
+    "failure_burst",
+    frozenset({EventType.OUTCOME}),
+    outcomes=frozenset({Outcome.FAILURE}),
+    duration=timedelta(minutes=5),
+)
+engine = BehaviorEngine(
+    patterns=[burst],
+    policies=[
+        PolicyRule("page", "failure_burst", 3, InterventionType.ESCALATE)
+    ],
+)
+
+
+def failure(minute: int) -> BehaviorEvent:
+    return BehaviorEvent.outcome_event(
+        Outcome.FAILURE,
+        scope="worker",
+        timestamp=T0 + timedelta(minutes=minute),
+    )
+
+
+kinds = [
+    (await engine.process(failure(minute))).intervention.kind.value
+    for minute in (0, 4, 9, 10, 11)
+]
+print(kinds)  # ['noop', 'noop', 'noop', 'noop', 'escalate']
+```
+
+The failure at minute 9 has left the first one behind: the window ending at 9 starts after
+minute 4, so only two failures are inside it. By minute 11, minutes 9, 10, and 11 are.
+
+[`InactivityPattern`](../../api/index.md#behaviorweave.InactivityPattern) observes every
+event in the scope and counts how many `timeout` periods have passed since the last
+*progress* event (one of `progress_types`, optionally limited to `progress_outcomes`).
+Patterns evaluate only when an event arrives, so a silent scope is detected only if the host
+reports [`heartbeat`](../../api/index.md#behaviorweave.BehaviorEvent.heartbeat) events, for
+example from a periodic task:
+
+```python
+from behaviorweave import InactivityPattern
+
+stalled = InactivityPattern(
+    "stalled",
+    timeout=timedelta(minutes=10),
+    progress_types=frozenset({EventType.OUTCOME}),
+    progress_outcomes=frozenset({Outcome.SUCCESS}),
+)
+engine = BehaviorEngine(
+    patterns=[stalled],
+    policies=[
+        PolicyRule(
+            "stall",
+            "stalled",
+            1,
+            InterventionType.WARNING,
+            cooldown=timedelta(minutes=30),
+        )
+    ],
+)
+done = BehaviorEvent.outcome_event(Outcome.SUCCESS, scope="job", timestamp=T0)
+await engine.process(done)
+beat = BehaviorEvent.heartbeat(
+    scope="job", timestamp=T0 + timedelta(minutes=12)
+)
+print((await engine.process(beat)).intervention.kind.value)  # warning
+```
+
+A policy on an inactivity pattern matches on every event while the scope stays inactive;
+give it a `cooldown` or `once_only` so it does not repeat on every heartbeat.
+
+Time semantics shared by both patterns:
+
+- **Event time, not wall-clock time.** Windows and timeouts are measured from event
+  timestamps, which are always timezone-aware, so replays and tests are deterministic.
+- **Half-open windows.** An entry exactly `duration` older than the newest event has left the
+  window.
+- **Late events.** An event older than the newest one is placed by its timestamp: counted if
+  it falls inside the current window, ignored otherwise. It never moves the window or the
+  inactivity reference backwards.
+- **Duplicates.** A redelivered `event_id` is not counted again.
+- **Bounded state.** A window keeps at most `max_entries` events per scope (256 by default);
+  inactivity keeps two timestamps.
 
 ## Configuring your own instances
 

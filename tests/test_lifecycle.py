@@ -218,3 +218,20 @@ def test_composite_sink_rejects_invalid_sinks() -> None:
     with pytest.raises(PolicyConfigurationError, match="not list"):
         # pyrefly: ignore[bad-argument-type]
         CompositeAuditSink(InMemoryAuditSink(), [])
+
+
+async def test_in_memory_sink_can_keep_only_the_latest_records() -> None:
+    sink = InMemoryAuditSink(max_records=2)
+    assert sink.max_records == 2
+    async with _engine(audit_sink=sink) as engine:
+        for seconds in range(5):
+            await engine.process(_tool("s", seconds, f"t{seconds}"))
+    assert [record.event.tool_name for record in sink.records] == ["t3", "t4"]
+    await sink.clear()
+    assert sink.records == ()
+
+
+@pytest.mark.parametrize("max_records", [0, -1, True])
+def test_in_memory_sink_rejects_invalid_limits(max_records: int) -> None:
+    with pytest.raises(PolicyConfigurationError, match="max_records"):
+        InMemoryAuditSink(max_records=max_records)

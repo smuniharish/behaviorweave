@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from uuid import uuid4
 
 from ...events import BehaviorEvent, EventType, Outcome
+from ...privacy import ArgumentPrivacy
 
 __all__ = ["LangGraphEventAdapter"]
 
@@ -15,7 +16,14 @@ class LangGraphEventAdapter:
 
     The adapter only builds events. It never routes, interrupts, or persists anything; the
     host decides how a decision such as `stop`, `pause`, or `redirect` affects the graph.
+
+    Args:
+        argument_privacy: How tool arguments are recorded and fingerprinted. Defaults to
+            [`ArgumentPrivacy()`][behaviorweave.ArgumentPrivacy].
     """
+
+    def __init__(self, *, argument_privacy: ArgumentPrivacy | None = None) -> None:
+        self.argument_privacy = argument_privacy
 
     def node(
         self,
@@ -43,7 +51,13 @@ class LangGraphEventAdapter:
         event_id: str | None = None,
     ) -> BehaviorEvent:
         """Return a `tool_call` event for a tool invoked from a graph."""
-        return BehaviorEvent.tool_call(tool_name, arguments, scope=scope, event_id=event_id)
+        return BehaviorEvent.tool_call(
+            tool_name,
+            arguments,
+            scope=scope,
+            event_id=event_id,
+            privacy=self.argument_privacy,
+        )
 
     def outcome(
         self,

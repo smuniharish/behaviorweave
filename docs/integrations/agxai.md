@@ -61,6 +61,11 @@ interventions inside the current instrumented run become agxai evidence and deci
 Outside a run nothing is recorded. Semantic records go to agxai's store/plugins; its
 observability stream exports canonical execution events, not semantic records.
 
+The records carry the intervention's kind, reason, pattern, policy, severity, count, and
+threshold, plus the event ID, scope, and provenance reference. Event metadata, including
+tool arguments, is never copied into agxai. agxai's own capture of tool inputs is governed
+by agxai's capture and disclosure policies, which you configure on the runtime.
+
 See the [complete agent example](https://github.com/smuniharish/behaviorweave/blob/master/examples/15_complete_agent_guard.py)
 for a guard, semantic audit sink, captured-event auditor, and runtime lifecycle together.
 

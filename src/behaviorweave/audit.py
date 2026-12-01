@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections import deque
 from collections.abc import Awaitable, Callable
 from threading import Lock
 
@@ -83,19 +84,30 @@ class CompositeAuditSink(AuditSink):
 
 
 class InMemoryAuditSink(AuditSink):
-    """Keeps every audit record in memory, in delivery order.
+    """Keeps audit records in memory, in delivery order.
 
-    Useful in tests, notebooks, and examples. Records are never evicted; use a durable sink
-    in long-running services.
+    Useful in tests, notebooks, and examples. By default every record is kept; set
+    ``max_records`` to keep only the most recent ones so memory stays bounded in a
+    long-running process. Use a durable sink when records must survive the process.
+
+    Args:
+        max_records: Maximum number of records kept; the oldest are discarded first.
+            ``None`` keeps every record.
+
+    Raises:
+        PolicyConfigurationError: If ``max_records`` is less than 1.
     """
 
-    def __init__(self) -> None:
-        self._records: list[AuditRecord] = []
+    def __init__(self, *, max_records: int | None = None) -> None:
+        if max_records is not None and (isinstance(max_records, bool) or max_records < 1):
+            raise PolicyConfigurationError("max_records must be a positive integer or None")
+        self.max_records = max_records
+        self._records: deque[AuditRecord] = deque(maxlen=max_records)
         self._lock = Lock()
 
     @property
     def records(self) -> tuple[AuditRecord, ...]:
-        """Every record delivered so far, oldest first."""
+        """The records kept so far, oldest first."""
         with self._lock:
             return tuple(self._records)
 

@@ -140,7 +140,8 @@ place.
 
 Pass an `audit_sink` to receive an immutable [`AuditRecord`](../../api/index.md#behaviorweave.AuditRecord)
 for every processed event: the event, the deciding pattern, its state snapshot, and the
-decision.
+decision. Records are deeply immutable. `InMemoryAuditSink` keeps every record by default;
+pass `max_records` to keep only the newest ones in long-running processes.
 
 ```python
 from behaviorweave import InMemoryAuditSink

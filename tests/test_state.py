@@ -1,5 +1,6 @@
 import json
 from datetime import timedelta
+from typing import Any
 
 import pytest
 
@@ -120,18 +121,22 @@ async def test_store_rejects_non_state_values() -> None:
         await store.update("k", lambda current: "state")
 
 
-async def test_store_isolates_nested_metadata() -> None:
+async def test_store_returns_deeply_immutable_metadata() -> None:
     store = InMemoryBehaviorStateStore()
-    payload = {"items": [1]}
+    payload = {"items": [1], "tags": {"a"}}
     await store.put("k", _state(metadata={"payload": payload}))
     payload["items"].append(2)
     fetched = await store.get("k")
     assert fetched is not None
-    # pyrefly: ignore[bad-index]
-    fetched.metadata["payload"]["items"].append(3)
+    nested: Any = fetched.metadata["payload"]
+    assert nested == {"items": (1,), "tags": frozenset({"a"})}
+    with pytest.raises(TypeError):
+        nested["items"] = ()
+    with pytest.raises(AttributeError):
+        nested["items"].append(3)
     again = await store.get("k")
     assert again is not None
-    assert again.metadata == {"payload": {"items": [1]}}
+    assert again.metadata == {"payload": {"items": (1,), "tags": frozenset({"a"})}}
 
 
 async def test_store_delete_scope_and_clear() -> None:

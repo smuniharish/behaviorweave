@@ -35,7 +35,10 @@ class PolicyRule:
         severity: Application-defined severity label copied to the intervention.
 
     ``cooldown`` and ``once_only`` are tracked per pattern history: per scope for consecutive,
-    streak, and oscillation patterns, and per scope and event identity for frequency patterns.
+    streak, oscillation, sliding-window, and inactivity patterns, and per scope and event
+    identity for frequency patterns. A frequency identity whose count restarts after
+    ``expire_after`` keeps its history; one evicted by ``max_identities`` starts a new history
+    when it is seen again.
 
     Raises:
         PolicyConfigurationError: If any field is invalid.

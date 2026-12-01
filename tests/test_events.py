@@ -38,6 +38,7 @@ def test_enum_values_are_stable() -> None:
         "delegation",
         "outcome",
         "retry",
+        "heartbeat",
         "custom",
     ]
     assert [o.value for o in Outcome] == ["success", "failure", "retry"]

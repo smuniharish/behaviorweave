@@ -7,6 +7,12 @@
 | No tool intervention | Check pattern ID, threshold, scope, and `block_on`; only configured kinds block. |
 | Stream ended without a failure streak | Cancellation and interruption are not failure outcomes. |
 | Resumed tool still blocked | Inspect `await middleware.halted(scope)` and explicitly `await middleware.release(scope)`. |
+| Guidance missing after a `Command` tool | The `Command` must include a `ToolMessage` for the call; look for the warning on the `behaviorweave` logger. |
+| Guarded node never observed | Only nodes wrapped with `guard.wrap` or that report events are observed. |
+| Graph keeps going after `on_block` routes | Static edges still run; use a conditional edge on a state update instead of `Command(goto=...)`. |
+| Frequency count restarted | Raise `max_identities` or `expire_after`; eviction and expiry restart an identity at 1. |
+| Inactivity never fires | Patterns run only on events; send `BehaviorEvent.heartbeat` events periodically. |
+| Secret visible in audit records | Add the key with `ArgumentPrivacy(redactor=SensitiveKeyRedactor(extra_keys=...))`, or set `capture=False`. |
 | Unexpected duplicate | Event IDs identify delivery, not argument identity; use a new ID for a new event. |
 | State lost on restart | Use durable storage rather than the in-memory default. |
 | Replicas lose increments | Use cross-process atomic updates, not the LangGraph adapter's instance-local locks. |

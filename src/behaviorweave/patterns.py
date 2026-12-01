@@ -7,10 +7,12 @@ decides what to do about it; that is the job of policies.
 
 from __future__ import annotations
 
+import bisect
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from .errors import PolicyConfigurationError
 from .events import BehaviorEvent, EventType, Outcome
@@ -19,15 +21,23 @@ from .state import _EVENT_RETENTION, BehaviorState, BehaviorStateStore
 __all__ = [
     "ConsecutivePattern",
     "FrequencyPattern",
+    "InactivityPattern",
     "OscillationPattern",
     "Pattern",
     "PatternObservation",
+    "SlidingWindowPattern",
     "StreakPattern",
     "built_in_patterns",
 ]
 
-# (next count, whether the event continues the active run)
-type _Step = tuple[int, bool]
+
+class _Step(NamedTuple):
+    count: int
+    """Count after the event."""
+    continues: bool
+    """Whether the event continues the active run, which keeps ``first_seen``."""
+    metadata: Mapping[str, Any] | None = None
+    """Replacement state metadata, or ``None`` to keep the current metadata."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,8 +133,8 @@ class ConsecutivePattern(Pattern):
 
         def step(current: BehaviorState | None) -> _Step:
             if current is not None and current.count and current.current_fingerprint == fingerprint:
-                return current.count + 1, True
-            return 1, False
+                return _Step(current.count + 1, True)
+            return _Step(1, False)
 
         return await _observe(
             self.pattern_id,
@@ -182,10 +192,10 @@ class StreakPattern(Pattern):
         def step(current: BehaviorState | None) -> _Step:
             count = current.count if current is not None else 0
             if hit:
-                return count + 1, count > 0
+                return _Step(count + 1, count > 0)
             if reset:
-                return 0, False
-            return count, True
+                return _Step(0, False)
+            return _Step(count, True)
 
         def describe(count: int) -> str:
             if count == 0:
@@ -239,8 +249,8 @@ class OscillationPattern(Pattern):
                 and fingerprint == current.previous_fingerprint
                 and fingerprint != current.current_fingerprint
             ):
-                return current.count + 1, current.count > 0
-            return 0, False
+                return _Step(current.count + 1, current.count > 0)
+            return _Step(0, False)
 
         def describe(count: int) -> str:
             if count == 0:
@@ -262,20 +272,44 @@ class OscillationPattern(Pattern):
 class FrequencyPattern(Pattern):
     """Counts every occurrence of each event identity within a scope.
 
-    Unlike streaks, the count never resets; it grows for as long as the scope's state is
-    retained. Each identity is tracked separately per event type.
+    Unlike streaks, the count does not reset when other events arrive. Each identity is
+    tracked separately per event type, in its own state, so policies on this pattern keep
+    separate cooldowns and history for every identity.
+
+    Retention is bounded in two ways, both measured in event time:
+
+    - ``expire_after``: an identity whose latest occurrence is at least this old restarts
+      at 1, and is removed from the scope once another identity's occurrence makes it
+      expire;
+    - ``max_identities``: the scope tracks at most this many identities; when a new one
+      arrives, the least recently seen identity is evicted.
+
+    The tracked identities are kept, ordered by their latest occurrence, in one extra state
+    per scope, which is updated once for every accepted event; eviction and expiration read
+    only its oldest entries and never scan the store. An evicted or expired identity loses its
+    count, cooldowns, and redelivery history: it starts again at 1 if it recurs, and a
+    redelivery of one of its earlier events is counted as a new occurrence. With both limits
+    set to ``None`` the pattern writes no index, and its states are removed only with the
+    scope or by the store's own expiration.
 
     Attributes:
         pattern_id: Unique pattern identifier.
         event_types: Event types this pattern observes.
+        expire_after: Idle time after which an identity's count restarts, or ``None`` to keep
+            counting for as long as its state is retained.
+        max_identities: Maximum identities tracked per scope, or ``None`` for no limit.
     """
 
     pattern_id: str
     event_types: frozenset[EventType]
+    expire_after: timedelta | None = None
+    max_identities: int | None = 256
 
     def __post_init__(self) -> None:
         _validate_pattern_id(self.pattern_id)
         object.__setattr__(self, "event_types", _event_types(self.event_types))
+        _validate_duration("expire_after", self.expire_after, optional=True)
+        _validate_limit("max_identities", self.max_identities, optional=True)
 
     def matches(self, event: BehaviorEvent) -> bool:
         """Return whether ``event`` has one of the configured event types."""
@@ -285,11 +319,14 @@ class FrequencyPattern(Pattern):
         """Increment the occurrence count of ``event``'s identity in its scope."""
         fingerprint = f"{event.event_type.value}/{event.identity()}"
         label = _label(event)
+        expire_after = self.expire_after
 
         def step(current: BehaviorState | None) -> _Step:
-            return (current.count + 1, True) if current is not None else (1, False)
+            if current is None or current.count == 0 or _expired(current, event, expire_after):
+                return _Step(1, False)
+            return _Step(current.count + 1, True)
 
-        return await _observe(
+        observation = await _observe(
             self.pattern_id,
             event,
             store,
@@ -297,6 +334,211 @@ class FrequencyPattern(Pattern):
             fingerprint,
             step,
             lambda count: f"'{label}' occurred {count} {_times(count)}",
+        )
+        if observation.accepted and (expire_after is not None or self.max_identities is not None):
+            await self._track(event.scope, fingerprint, observation.state, store)
+        return observation
+
+    async def _track(
+        self, scope: str, fingerprint: str, state: BehaviorState, store: BehaviorStateStore
+    ) -> None:
+        """Mark ``fingerprint`` as recently seen, then drop expired and excess identities."""
+        seen = _micros(state.last_seen) if state.last_seen is not None else 0
+        expire_after = self.expire_after
+        limit = self.max_identities
+        removed: list[str] = []
+
+        def apply(current: BehaviorState | None) -> BehaviorState:
+            nonlocal removed
+            others = [entry for entry in _index(current) if entry[0] != fingerprint]
+            reference = max(seen, others[-1][1]) if others else seen
+            keep_from = 0
+            if expire_after is not None:
+                cutoff = reference - _micros_of(expire_after)
+                keep_from = bisect.bisect_right(others, cutoff, key=_entry_time)
+            if limit is not None:
+                keep_from = max(keep_from, len(others) - (limit - 1))
+            removed = [identity for identity, _ in others[:keep_from]]
+            kept = others[keep_from:]
+            bisect.insort(kept, (fingerprint, seen), key=_entry_time)
+            return BehaviorState(
+                pattern_id=self.pattern_id,
+                scope=scope,
+                count=len(kept),
+                last_seen=_from_micros(reference),
+                metadata={"identities": [list(entry) for entry in kept]},
+                version=current.version + 1 if current is not None else 1,
+            )
+
+        await store.update(_state_key(scope, self.pattern_id), apply)
+        for identity in removed:
+            await store.delete(_state_key(scope, self.pattern_id, identity))
+
+
+@dataclass(frozen=True, slots=True)
+class SlidingWindowPattern(Pattern):
+    """Counts matching events inside a sliding window of time, of events, or both.
+
+    Every event of one of ``event_types`` enters the window; it is a *hit* when ``outcomes``
+    is empty or its outcome is one of ``outcomes`` (a `retry` event without an outcome counts
+    as [`Outcome.RETRY`][behaviorweave.Outcome.RETRY]). The count is the number of hits in the
+    window, so ``event_types={OUTCOME}``, ``outcomes={FAILURE}``, and ``duration=5 minutes``
+    counts failures in the last five minutes, while adding ``size=10`` counts failures among
+    the last ten outcomes within that time.
+
+    The window is anchored at the scope's latest event time, never the wall clock, and is
+    half-open: an entry exactly ``duration`` older than the latest event has left the window.
+    A late event is placed by its timestamp: it is counted if it falls inside the window and
+    ignored otherwise. Windows are scope-wide, like streaks.
+
+    The window keeps at most ``max_entries`` events, so a time window whose traffic exceeds
+    it counts only the newest ``max_entries`` events; size it above the largest threshold you
+    use.
+
+    Attributes:
+        pattern_id: Unique pattern identifier.
+        event_types: Event types that enter the window.
+        outcomes: Outcomes that count as hits; empty counts every event.
+        duration: Length of the time window, or ``None`` for a window of ``size`` events only.
+        size: Number of most recent events in the window, or ``None`` for a time window only.
+        max_entries: Hard limit on the events retained per scope.
+    """
+
+    pattern_id: str
+    event_types: frozenset[EventType]
+    outcomes: frozenset[Outcome] = frozenset()
+    duration: timedelta | None = None
+    size: int | None = None
+    max_entries: int = 256
+
+    def __post_init__(self) -> None:
+        _validate_pattern_id(self.pattern_id)
+        object.__setattr__(self, "event_types", _event_types(self.event_types))
+        object.__setattr__(self, "outcomes", _outcomes(self.outcomes))
+        _validate_duration("duration", self.duration, optional=True)
+        _validate_limit("size", self.size, optional=True)
+        _validate_limit("max_entries", self.max_entries, optional=False)
+        if self.duration is None and self.size is None:
+            raise PolicyConfigurationError("set duration, size, or both")
+        if self.size is not None and self.size > self.max_entries:
+            raise PolicyConfigurationError("size cannot exceed max_entries")
+
+    def matches(self, event: BehaviorEvent) -> bool:
+        """Return whether ``event`` has one of the configured event types."""
+        return event.event_type in self.event_types
+
+    async def observe(self, event: BehaviorEvent, store: BehaviorStateStore) -> PatternObservation:
+        """Add ``event`` to its scope's window and count the hits inside it."""
+        hit = not self.outcomes or _effective_outcome(event) in self.outcomes
+        timestamp = _micros(event.timestamp)
+        label = _window_label(self.event_types, self.outcomes)
+        span = _window_span(self.duration, self.size)
+
+        def step(current: BehaviorState | None) -> _Step:
+            entries = _window(current)
+            bisect.insort(entries, (timestamp, int(hit)), key=_entry_key)
+            entries = entries[-self.max_entries :]
+            if self.duration is not None:
+                cutoff = entries[-1][0] - _micros_of(self.duration)
+                entries = entries[bisect.bisect_right(entries, cutoff, key=_entry_key) :]
+            if self.size is not None:
+                entries = entries[-self.size :]
+            count = sum(flag for _, flag in entries)
+            previous = current.count if current is not None else 0
+            return _Step(
+                count,
+                previous > 0 and count > 0,
+                {"window": [list(entry) for entry in entries]},
+            )
+
+        return await _observe(
+            self.pattern_id,
+            event,
+            store,
+            _state_key(event.scope, self.pattern_id),
+            event.identity(),
+            step,
+            lambda count: f"{count} {label} in the last {span}",
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class InactivityPattern(Pattern):
+    """Counts how many ``timeout`` periods have passed in a scope without progress.
+
+    A *progress* event has one of ``progress_types`` and, when ``progress_outcomes`` is set,
+    one of those outcomes. Every event in the scope is observed, so the count is
+    ``floor((latest event time - latest progress time) / timeout)``: 0 while the scope is
+    making progress, 1 once a full timeout has passed without progress, and so on. Before the
+    first progress event, the first event observed in the scope is the baseline. A late event
+    never moves either time backwards.
+
+    Patterns evaluate only when events arrive, so a silent scope is not detected on its own:
+    have the host send [`BehaviorEvent.heartbeat`][behaviorweave.BehaviorEvent.heartbeat]
+    events, for example from a periodic task. A policy on this pattern fires on every event
+    while the count is at or above its threshold; give it a ``cooldown`` or ``once_only``.
+
+    Attributes:
+        pattern_id: Unique pattern identifier.
+        timeout: Time without progress that counts as one inactive period.
+        progress_types: Event types that count as progress.
+        progress_outcomes: Outcomes that progress events must carry; empty accepts any.
+    """
+
+    pattern_id: str
+    timeout: timedelta
+    progress_types: frozenset[EventType]
+    progress_outcomes: frozenset[Outcome] = frozenset()
+
+    def __post_init__(self) -> None:
+        _validate_pattern_id(self.pattern_id)
+        _validate_duration("timeout", self.timeout, optional=False)
+        object.__setattr__(self, "progress_types", _event_types(self.progress_types))
+        object.__setattr__(self, "progress_outcomes", _outcomes(self.progress_outcomes))
+
+    def matches(self, event: BehaviorEvent) -> bool:  # noqa: ARG002 - every event counts
+        """Return ``True``: every event shows whether the scope is still making progress."""
+        return True
+
+    def is_progress(self, event: BehaviorEvent) -> bool:
+        """Return whether ``event`` counts as progress."""
+        return event.event_type in self.progress_types and (
+            not self.progress_outcomes or _effective_outcome(event) in self.progress_outcomes
+        )
+
+    async def observe(self, event: BehaviorEvent, store: BehaviorStateStore) -> PatternObservation:
+        """Update the scope's latest progress and event times and count inactive periods."""
+        timestamp = _micros(event.timestamp)
+        progress = self.is_progress(event)
+        timeout = _micros_of(self.timeout)
+
+        def step(current: BehaviorState | None) -> _Step:
+            metadata = current.metadata if current is not None else {}
+            last_progress = _int(metadata.get("last_progress"), timestamp)
+            reference = max(_int(metadata.get("reference"), timestamp), timestamp)
+            if progress:
+                last_progress = max(last_progress, timestamp)
+            count = (reference - last_progress) // timeout
+            previous = current.count if current is not None else 0
+            return _Step(
+                count,
+                previous > 0 and count > 0,
+                {"last_progress": last_progress, "reference": reference},
+            )
+
+        def describe(count: int) -> str:
+            if count == 0:
+                return "progressing"
+            return f"no progress for {count} x {_duration_text(self.timeout)}"
+
+        return await _observe(
+            self.pattern_id,
+            event,
+            store,
+            _state_key(event.scope, self.pattern_id),
+            "progress" if progress else "inactive",
+            step,
+            describe,
         )
 
 
@@ -317,8 +559,7 @@ async def _observe(
             accepted = False
             return current
         accepted = True
-        count, continues = step(current)
-        return _advance(current, pattern_id, event, fingerprint, count, continues)
+        return _advance(current, pattern_id, event, fingerprint, step(current))
 
     state = await store.update(key, apply)
     return PatternObservation(
@@ -338,10 +579,10 @@ def _advance(
     pattern_id: str,
     event: BehaviorEvent,
     fingerprint: str,
-    count: int,
-    continues: bool,
+    step: _Step,
 ) -> BehaviorState:
     timestamp = event.timestamp
+    count = step.count
     if current is None:
         return BehaviorState(
             pattern_id=pattern_id,
@@ -352,20 +593,22 @@ def _advance(
             current_fingerprint=fingerprint,
             event_count=1,
             seen_event_ids=(event.event_id,),
+            metadata=step.metadata if step.metadata is not None else {},
             version=1,
         )
     if count == 0:
         first_seen = None
-    elif continues:
+    elif step.continues:
         first_seen = current.first_seen
     else:
         first_seen = timestamp
+    last_seen = current.last_seen
     return BehaviorState(
         pattern_id=pattern_id,
         scope=current.scope,
         count=count,
         first_seen=first_seen,
-        last_seen=timestamp,
+        last_seen=timestamp if last_seen is None or timestamp > last_seen else last_seen,
         previous_fingerprint=current.current_fingerprint,
         current_fingerprint=fingerprint,
         event_count=current.event_count + 1,
@@ -373,9 +616,102 @@ def _advance(
         cooldowns=current.cooldowns,
         seen_event_ids=(*current.seen_event_ids[1 - _EVENT_RETENTION :], event.event_id),
         emissions=current.emissions,
-        metadata=current.metadata,
+        metadata=step.metadata if step.metadata is not None else current.metadata,
         version=current.version + 1,
     )
+
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_MICROSECOND = timedelta(microseconds=1)
+
+
+def _micros(moment: datetime) -> int:
+    """Exact microseconds since the Unix epoch, independent of the datetime's time zone."""
+    return (moment - _EPOCH) // _MICROSECOND
+
+
+def _micros_of(duration: timedelta) -> int:
+    return duration // _MICROSECOND
+
+
+def _from_micros(value: int) -> datetime:
+    return _EPOCH + timedelta(microseconds=value)
+
+
+def _int(value: object, default: int) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) else default
+
+
+def _entry_time(entry: tuple[str, int]) -> int:
+    return entry[1]
+
+
+def _entry_key(entry: tuple[int, int]) -> int:
+    return entry[0]
+
+
+def _index(state: BehaviorState | None) -> list[tuple[str, int]]:
+    """Tracked identities of a `FrequencyPattern` scope, oldest occurrence first."""
+    raw = state.metadata.get("identities") if state is not None else None
+    if not isinstance(raw, Sequence):
+        return []
+    return [
+        (str(entry[0]), _int(entry[1], 0))
+        for entry in raw
+        if isinstance(entry, Sequence) and len(entry) == 2
+    ]
+
+
+def _window(state: BehaviorState | None) -> list[tuple[int, int]]:
+    """Retained `SlidingWindowPattern` entries of a scope, oldest first."""
+    raw = state.metadata.get("window") if state is not None else None
+    if not isinstance(raw, Sequence):
+        return []
+    return [
+        (_int(entry[0], 0), 1 if entry[1] else 0)
+        for entry in raw
+        if isinstance(entry, Sequence) and len(entry) == 2
+    ]
+
+
+def _expired(state: BehaviorState, event: BehaviorEvent, expire_after: timedelta | None) -> bool:
+    return (
+        expire_after is not None
+        and state.last_seen is not None
+        and event.timestamp - state.last_seen >= expire_after
+    )
+
+
+def _validate_duration(name: str, value: object, *, optional: bool) -> None:
+    if value is None and optional:
+        return
+    if not isinstance(value, timedelta) or value <= timedelta(0):
+        raise PolicyConfigurationError(f"{name} must be a positive timedelta")
+
+
+def _validate_limit(name: str, value: object, *, optional: bool) -> None:
+    if value is None and optional:
+        return
+    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+        raise PolicyConfigurationError(f"{name} must be a positive integer")
+
+
+def _window_label(event_types: frozenset[EventType], outcomes: frozenset[Outcome]) -> str:
+    names = outcomes or event_types
+    return "/".join(sorted(item.value for item in names)) + " events"
+
+
+def _window_span(duration: timedelta | None, size: int | None) -> str:
+    parts = []
+    if size is not None:
+        parts.append(f"{size} events")
+    if duration is not None:
+        parts.append(_duration_text(duration))
+    return " and ".join(parts)
+
+
+def _duration_text(duration: timedelta) -> str:
+    return f"{duration.total_seconds():g}s"
 
 
 def _state_key(*parts: str) -> str:
@@ -441,7 +777,7 @@ _BUILT_IN_PATTERNS: tuple[Pattern, ...] = (
     ),
     ConsecutivePattern("delegation_streak", frozenset({EventType.DELEGATION})),
     OscillationPattern("oscillation", frozenset({EventType.AGENT_HANDOFF, EventType.DELEGATION})),
-    FrequencyPattern("event_frequency", frozenset(EventType)),
+    FrequencyPattern("event_frequency", frozenset(EventType) - {EventType.HEARTBEAT}),
 )
 
 

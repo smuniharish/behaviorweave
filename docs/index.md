@@ -86,7 +86,10 @@ print(decision.intervention.reason)  # 'get_alarm' occurred 3 consecutive times
 | `success_streak` | Consecutive successes, reset by a failure or retry. |
 | `delegation_streak` | Consecutive delegations to the same agent. |
 | `oscillation` | Handoffs or delegations bouncing back and forth between two agents. |
-| `event_frequency` | Total occurrences of each event identity. |
+| `event_frequency` | Total occurrences of each event identity, with bounded memory. |
+
+Add [`SlidingWindowPattern`](guide/concepts/patterns.md#time-based-patterns) for counts
+within a time or event window and `InactivityPattern` for missing progress.
 
 ## Downloads
 
@@ -129,5 +132,5 @@ interactive charts on the [ClickPy dashboard](https://clickpy.clickhouse.com/das
 - [Quickstart](getting-started/quickstart.md): install BehaviorWeave and guard an agent in five minutes.
 - [Concepts](guide/concepts/events.md): events, patterns, policies, and state.
 - [LangChain middleware](integrations/langchain.md): guard any `create_agent` agent.
-- [Examples](examples/index.md): twenty runnable integration and policy scenarios.
+- [Examples](examples/index.md): twenty-three runnable integration and policy scenarios.
 - [API reference](api/index.md): every public class and function.

@@ -28,6 +28,13 @@ from langchain_core.utils.function_calling import convert_to_openai_tool
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 MACHINE = {"machine": "ETCH-3"}
+TOKEN = "sk-support-" + "7f3a9c" * 4
+TICKET = {
+    "customer_email": "ana.silva@example.com",
+    "api_token": TOKEN,
+    "summary": "VPN drops every hour",
+    "headers": {"Authorization": f"Bearer {TOKEN}", "X-Team": "support"},
+}
 
 type Responder = Callable[[Sequence[BaseMessage], tuple[str, ...]], AIMessage]
 
@@ -310,6 +317,38 @@ EXAMPLE_RUNS: dict[str, tuple[Responder, list[str], Callable[[str], None] | None
             "Released conversation-1: 1 behavior state(s).",
         ],
         lambda output: assert_count(output, ": noop", 4),
+    ),
+    "21_langgraph_node_guard.py": (
+        writer_and_reviewer,
+        [
+            "[guard] write: stop",
+            "Stopped by: Revision budget exhausted: publish the latest draft.",
+            "ETCH-3 raised a chamber-pressure alarm.",
+        ],
+        lambda output: assert_count(output, "[guard] review: noop", 3),
+    ),
+    "22_tool_argument_privacy.py": (
+        calls(*[("open_ticket", TICKET)] * 2),
+        [
+            "Ticket T-1042 opened by support for ana.silva@example.com: VPN drops every hour",
+            "[BehaviorWeave:nudge] You already have this result.",
+            '  open_ticket {"api_token": "[REDACTED]", "customer_email": "[REDACTED]", '
+            '"headers": {"Authorization": "[REDACTED]", "X-Team": "support"}, '
+            '"summary": "VPN drops every hour"}',
+            "Secrets in audit records: none",
+        ],
+        lambda output: assert_count(output, "    fingerprint: open_ticket#", 2),
+    ),
+    "23_temporal_patterns.py": (
+        calls(),
+        [
+            "09:05 payment failed     -> escalate: Three payment failures within five minutes",
+            "09:05 redelivered        -> escalate (duplicate, not counted)",
+            "09:12 heartbeat          -> warning: No successful payment for ten minutes.",
+            "09:14 heartbeat          -> noop",
+            "09:04 late failure       -> noop",
+        ],
+        lambda output: assert_count(output, "-> escalate", 2),
     ),
 }
 

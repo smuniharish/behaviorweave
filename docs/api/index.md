@@ -24,6 +24,20 @@ without notice.
 
 ::: behaviorweave.Outcome
 
+## Argument privacy
+
+::: behaviorweave.ArgumentPrivacy
+
+::: behaviorweave.ArgumentRedactor
+
+::: behaviorweave.SensitiveKeyRedactor
+
+::: behaviorweave.DEFAULT_SENSITIVE_KEYS
+
+::: behaviorweave.DEFAULT_SECRET_PATTERNS
+
+::: behaviorweave.REDACTED
+
 ## Patterns
 
 ::: behaviorweave.built_in_patterns
@@ -39,6 +53,10 @@ without notice.
 ::: behaviorweave.OscillationPattern
 
 ::: behaviorweave.FrequencyPattern
+
+::: behaviorweave.SlidingWindowPattern
+
+::: behaviorweave.InactivityPattern
 
 ## Policies
 
@@ -103,6 +121,14 @@ without notice.
       heading_level: 4
 
 ::: behaviorweave.integrations.langgraph.LangGraphBehaviorStateStore
+    options:
+      heading_level: 4
+
+::: behaviorweave.integrations.langgraph.BehaviorWeaveNodeGuard
+    options:
+      heading_level: 4
+
+::: behaviorweave.integrations.langgraph.NodeBlockedError
     options:
       heading_level: 4
 

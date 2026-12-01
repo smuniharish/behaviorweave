@@ -53,8 +53,13 @@ process, or choose the PostgreSQL/Redis reference implementation for replicas.
 
 Atomic updates prevent lost counts, double-counted redeliveries, and duplicate once-only
 emissions. The retained event-ID window bounds replay history; older redeliveries may count
-again. Per-identity frequency histories grow with identity cardinality: use a TTL and release
-finished scopes in long-lived services.
+again.
+
+Every per-scope state is bounded: frequency patterns keep at most `max_identities`
+identities ([Frequency retention](patterns.md#frequency-retention)), sliding windows keep at
+most `max_entries` events, and inactivity keeps two timestamps. The number of scopes is not
+bounded by BehaviorWeave, so in long-lived services release finished scopes and give durable
+stores a `ttl`. `InMemoryAuditSink(max_records=...)` keeps only the newest audit records.
 
 ## Releasing a scope
 

@@ -1,8 +1,28 @@
 # Changelog
 
-## Unreleased
+## [1.2.0]
 
-- Add live PyPI download statistics to the README and documentation home.
+- Tool-call arguments are redacted before they reach events, callbacks, audit sinks, state
+  stores, and telemetry. `ArgumentPrivacy` controls capture, redaction, and HMAC
+  fingerprints; `SensitiveKeyRedactor` matches credential and personal-data keys at any depth
+  plus credential-shaped strings, and accepts custom keys and patterns; `ArgumentRedactor`
+  is the ABC for custom redaction. The LangChain middleware and both event adapters take
+  `argument_privacy`.
+- `FrequencyPattern` keeps a bounded number of identities per scope (`max_identities`,
+  least recently seen evicted first) and can expire idle identities (`expire_after`).
+- `SlidingWindowPattern` counts matching events in a time window, an event window, or both;
+  `InactivityPattern` counts periods without progress; `BehaviorEvent.heartbeat()` marks the
+  passage of time for silent scopes. Both follow event time and handle late and duplicate
+  events deterministically.
+- `BehaviorWeaveNodeGuard` applies policies to LangGraph nodes without changing them, with
+  blocking, `on_block` outputs, decision hooks, outcome tracking, and interrupt-safe replay.
+- The LangChain middleware delivers guidance in tool results that are LangGraph `Command`
+  objects or result lists, preserving routing, handoffs, and every other state update.
+- Events, interventions, states, and audit records are deeply immutable snapshots.
+- `InMemoryAuditSink(max_records=...)` keeps only the latest records.
+- Three new examples: LangGraph node guard, tool-argument privacy, and temporal patterns.
+- OpenTelemetry dependencies raised to 1.45.3.
+- Live PyPI download statistics in the README and documentation home.
 
 ## [1.1.1]
 

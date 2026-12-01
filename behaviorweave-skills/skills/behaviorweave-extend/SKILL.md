@@ -1,10 +1,10 @@
 ---
 name: behaviorweave-extend
-description: "Implement, test, and review custom BehaviorWeave storage backends, patterns, and audit sinks using async ABCs. Use for distributed PostgreSQL/Redis state, LangGraph BaseStore adapters, atomic updates, custom deterministic detectors, and downstream agxai provider injection. Not for routine middleware configuration; use behaviorweave for that."
+description: "Implement, test, and review custom BehaviorWeave storage backends, patterns, audit sinks, and argument redactors using async ABCs. Use for distributed PostgreSQL/Redis state, LangGraph BaseStore adapters, atomic updates, custom deterministic detectors, and downstream agxai provider injection. Not for routine middleware configuration; use behaviorweave for that."
 license: Apache-2.0
-compatibility: Python 3.12 through 3.15 with behaviorweave 1.1.x. Contract tests need no pytest-specific API.
+compatibility: Python 3.12 through 3.15 with behaviorweave 1.2 or newer 1.x. Contract tests need no pytest-specific API.
 metadata:
-  version: "1.1.1"
+  version: "1.2.0"
   documentation: "https://behaviorweave.readthedocs.io"
 ---
 
@@ -31,6 +31,12 @@ metadata:
   including keys rewritten from another scope, and returns how many it removed.
 - Custom patterns preserve cooldowns/emissions and deduplicate retained event IDs.
 - Audit sinks implement `async write(record)` and optional async flush/close.
+- Pattern state stays bounded per scope: cap per-identity or per-event collections, as
+  `FrequencyPattern(max_identities=...)` and `SlidingWindowPattern(max_entries=...)` do.
+- Time-based patterns use event timestamps, never the wall clock, and ignore late events
+  outside their window.
+- Redactors subclass `ArgumentRedactor`, return a new mapping, and never raise messages that
+  contain argument values.
 - The LangGraph store adapter has instance-local locks, not distributed transactions.
 - Inject configured clients/providers; never restrict downstream customization to a URL
   when the downstream package supports richer configuration.

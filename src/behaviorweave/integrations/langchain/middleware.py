@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import inspect
+import logging
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
-from typing import Any
+from dataclasses import replace
+from typing import Any, TypeGuard
 from uuid import uuid4
 
 from langchain.agents.middleware import AgentMiddleware, ToolCallRequest
@@ -18,9 +20,12 @@ from ...errors import EventValidationError
 from ...events import BehaviorEvent, Outcome
 from ...interventions import InterventionDecision, InterventionType
 from ...patterns import _state_key
+from ...privacy import ArgumentPrivacy
 from ...state import BehaviorState
 
 __all__ = ["BehaviorWeaveMiddleware", "default_guidance"]
+
+_logger = logging.getLogger(__name__)
 
 type ScopeResolver = Callable[[ToolCallRequest], str]
 """Returns the behavior scope for a tool call request."""
@@ -37,6 +42,7 @@ _ToolResult = ToolMessage | Command[Any]
 # this many of the tool calls whose outcomes halted it.
 _HALT = "behaviorweave.halt"
 _MAX_HALT_ORIGINS = 256
+_MESSAGES = "messages"
 
 
 def default_guidance(decision: InterventionDecision) -> str:
@@ -57,13 +63,20 @@ class BehaviorWeaveMiddleware(AgentMiddleware):
        returns an error ``ToolMessage`` containing the guidance, so the model sees why the call
        did not run;
     3. otherwise runs the tool and appends guidance for any other actionable decision to the
-       tool result;
+       tool result: to a returned ``ToolMessage``, or to the ``ToolMessage`` for this call
+       inside a returned ``Command`` update or list, leaving every other state update, the
+       routing target, and the target graph unchanged. A result without such a message, such
+       as a handoff ``Command`` addressed to the parent graph, cannot carry guidance; it is
+       returned unchanged and a warning is logged to the ``behaviorweave`` logger;
     4. if ``track_outcomes`` is enabled, records a `success` or `failure` outcome for the
-       result, which drives the failure, retry, and success streak patterns. An outcome
+       result, which drives the failure, retry, and success streak patterns. A result is a
+       failure when the tool raises or its ``ToolMessage`` has ``status="error"``. An outcome
        decision whose kind is in ``block_on`` cannot refuse the call that already ran, so it
        halts the scope: later tool calls in that scope are refused until
        [`release`][behaviorweave.integrations.langchain.BehaviorWeaveMiddleware.release] is
        called.
+
+    Tool arguments are recorded on events only after ``argument_privacy`` has redacted them.
 
     Halts are kept in the engine's [`BehaviorStateStore`][behaviorweave.BehaviorStateStore],
     so with a shared durable store they survive restarts and apply to every process that
@@ -98,6 +111,9 @@ class BehaviorWeaveMiddleware(AgentMiddleware):
             [`default_guidance`][behaviorweave.integrations.langchain.default_guidance].
         name: Middleware name; set it when an agent uses more than one instance. Halts are
             stored per name, so instances with different names halt independently.
+        argument_privacy: How tool arguments are recorded and fingerprinted. Defaults to
+            [`ArgumentPrivacy()`][behaviorweave.ArgumentPrivacy], which redacts credentials
+            and personal identifiers.
 
     Example:
         ```python
@@ -123,6 +139,7 @@ class BehaviorWeaveMiddleware(AgentMiddleware):
         on_decision: DecisionHook | None = None,
         formatter: GuidanceFormatter | None = None,
         name: str | None = None,
+        argument_privacy: ArgumentPrivacy | None = None,
     ) -> None:
         super().__init__()
         self.engine = engine
@@ -131,6 +148,7 @@ class BehaviorWeaveMiddleware(AgentMiddleware):
         self.track_outcomes = track_outcomes
         self.on_decision = on_decision
         self.formatter: GuidanceFormatter = formatter or default_guidance
+        self.argument_privacy = argument_privacy
         self._name = name
 
     @property
@@ -189,8 +207,8 @@ class BehaviorWeaveMiddleware(AgentMiddleware):
         except Exception:
             run_sync(self._after(request, scope, event_id, failed=True))
             raise
-        outcome = run_sync(self._after(request, scope, event_id, failed=_is_error(result)))
-        return self._annotate(result, decision, outcome)
+        outcome = run_sync(self._after(request, scope, event_id, failed=_is_error(request, result)))
+        return self._annotate(request, result, decision, outcome)
 
     async def awrap_tool_call(
         self,
@@ -208,8 +226,8 @@ class BehaviorWeaveMiddleware(AgentMiddleware):
         except Exception:
             await self._after(request, scope, event_id, failed=True)
             raise
-        outcome = await self._after(request, scope, event_id, failed=_is_error(result))
-        return self._annotate(result, decision, outcome)
+        outcome = await self._after(request, scope, event_id, failed=_is_error(request, result))
+        return self._annotate(request, result, decision, outcome)
 
     async def _before(
         self, request: ToolCallRequest
@@ -218,7 +236,11 @@ class BehaviorWeaveMiddleware(AgentMiddleware):
         event_id = _tool_event_id(request)
         call = request.tool_call
         event = BehaviorEvent.tool_call(
-            call["name"], call.get("args") or {}, scope=scope, event_id=event_id
+            call["name"],
+            call.get("args") or {},
+            scope=scope,
+            event_id=event_id,
+            privacy=self.argument_privacy,
         )
         decision = await self.engine.process(event)
         await self._notify(decision, event)
@@ -296,18 +318,99 @@ class BehaviorWeaveMiddleware(AgentMiddleware):
         )
 
     def _annotate(
-        self, result: _ToolResult, *decisions: InterventionDecision | None
+        self,
+        request: ToolCallRequest,
+        result: _ToolResult,
+        *decisions: InterventionDecision | None,
     ) -> _ToolResult:
         notes = [self.formatter(d) for d in decisions if d is not None and d.actionable]
-        if not notes or not isinstance(result, ToolMessage):
+        if not notes:
             return result
         guidance = "\n".join(notes)
-        content = result.content
-        if isinstance(content, str):
-            updated: str | list[Any] = f"{content}\n{guidance}" if content else guidance
-        else:
-            updated = [*content, {"type": "text", "text": guidance}]
-        return result.model_copy(update={"content": updated})
+        call_id = request.tool_call.get("id")
+        annotated = _rewrite(result, call_id, lambda message: _with_guidance(message, guidance))
+        if annotated is None:
+            _logger.warning(
+                "BehaviorWeave guidance for tool call %r of %r was not delivered: the tool "
+                "result has no ToolMessage for the call",
+                call_id,
+                request.tool_call.get("name"),
+            )
+            return result
+        return annotated
+
+
+def _rewrite(
+    result: object, call_id: str | None, fn: Callable[[Any], Any], *, strict: bool = False
+) -> Any | None:
+    """Apply ``fn`` to the ToolMessage that answers ``call_id`` inside ``result``.
+
+    The message may be the result itself, sit in a ``Command`` update (a state mapping with a
+    ``messages`` entry, or a message list), or sit in a list of results. Messages may be
+    ``ToolMessage`` objects or message dictionaries. Returns the rewritten result, preserving
+    every other field, or ``None`` when no such message exists. A bare ``ToolMessage`` result
+    always answers the call; inside containers the ``tool_call_id`` must match.
+    """
+    if isinstance(result, ToolMessage | Mapping):
+        return fn(result) if _answers(result, call_id, strict=strict) else None
+    if isinstance(result, Command):
+        update = result.update
+        if isinstance(update, Mapping):
+            messages = _rewrite(update.get(_MESSAGES), call_id, fn, strict=True)
+            return (
+                None
+                if messages is None
+                else replace(result, update={**update, _MESSAGES: messages})
+            )
+        if _is_pairs(update):
+            # LangGraph reads a list of (channel, value) pairs as a state update.
+            for index, (channel, value) in enumerate(update):
+                if channel == _MESSAGES:
+                    messages = _rewrite(value, call_id, fn, strict=True)
+                    if messages is not None:
+                        pairs = [*update[:index], (channel, messages), *update[index + 1 :]]
+                        return replace(result, update=pairs)
+            return None
+        messages = _rewrite(update, call_id, fn, strict=True)
+        return None if messages is None else replace(result, update=messages)
+    if isinstance(result, list | tuple):
+        for index, item in enumerate(result):
+            rewritten = _rewrite(item, call_id, fn, strict=True)
+            if rewritten is not None:
+                return [*result[:index], rewritten, *result[index + 1 :]]
+    return None
+
+
+def _is_pairs(update: object) -> TypeGuard[list[tuple[str, Any]]]:
+    return (
+        isinstance(update, list)
+        and bool(update)
+        and all(
+            isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str)
+            for item in update
+        )
+    )
+
+
+def _answers(
+    message: ToolMessage | Mapping[str, Any], call_id: str | None, *, strict: bool
+) -> bool:
+    if isinstance(message, ToolMessage):
+        return not strict or message.tool_call_id == call_id
+    kind = message.get("type") or message.get("role")
+    return kind == "tool" and message.get("tool_call_id") == call_id
+
+
+def _with_guidance(message: Any, guidance: str) -> Any:
+    if isinstance(message, ToolMessage):
+        return message.model_copy(update={"content": _join(message.content, guidance)})
+    return {**message, "content": _join(message.get("content"), guidance)}
+
+
+def _join(content: object, guidance: str) -> str | list[Any]:
+    if isinstance(content, list):
+        return [*content, {"type": "text", "text": guidance}]
+    return f"{content}\n{guidance}" if content else guidance
 
 
 def _tool_event_id(request: ToolCallRequest) -> str:
@@ -323,8 +426,20 @@ def _tool_event_id(request: ToolCallRequest) -> str:
     return call_id
 
 
-def _is_error(result: _ToolResult) -> bool:
-    return isinstance(result, ToolMessage) and result.status == "error"
+def _is_error(request: ToolCallRequest, result: object) -> bool:
+    """Whether the ToolMessage answering the call reports ``status="error"``."""
+    found: list[Any] = []
+
+    def capture(message: Any) -> Any:
+        found.append(message)
+        return message
+
+    _rewrite(result, request.tool_call.get("id"), capture)
+    if not found:
+        return False
+    message = found[0]
+    status = message.status if isinstance(message, ToolMessage) else message.get("status")
+    return status == "error"
 
 
 def _halt_decision(state: BehaviorState | None) -> InterventionDecision | None:

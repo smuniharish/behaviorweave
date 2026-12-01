@@ -14,6 +14,16 @@
 11. For an ABC construction error, implement all abstract methods and inherit the actual ABC.
 12. For agxai capture, remember that cancelled/interrupted executions have no outcome;
     captured tool identity has no raw arguments.
+13. For a secret in audit records, add its key with `SensitiveKeyRedactor(extra_keys=...)`
+    or set `ArgumentPrivacy(capture=False)`, and pass it to every middleware and adapter.
+14. For missing guidance after a `Command` tool, include the call's `ToolMessage` in the
+    `Command` update; check the warning on the `behaviorweave` logger.
+15. For an inactivity policy that never fires, send periodic `heartbeat` events; patterns
+    run only when events arrive.
+16. For a frequency or window count that restarted, raise `max_identities`, `expire_after`,
+    or `max_entries`; eviction and expiry restart counts.
+17. For a guarded graph that continues after `on_block`, remember that static edges still
+    run; route with a conditional edge on state.
 
 Do not silently recover from backend/audit failures or change private state keys. Reproduce
 the behavior with fixed timestamps and deterministic events, then add a policy regression test.

@@ -24,7 +24,13 @@ your application decides when to nudge, escalate, request review, or stop.
   no model call is needed to evaluate a policy.
 - **Async-first:** engine, storage, audit, and lifecycle operations are awaitable.
 - **LangChain middleware:** guard `create_agent` and Deep Agents tool calls; scope by thread,
-  append guidance, block configured kinds, and track outcomes.
+  append guidance (also inside `Command` results), block configured kinds, and track outcomes.
+- **LangGraph node guard:** wrap sync or async nodes to evaluate policies before each run,
+  with checkpoint replay and interrupts preserved.
+- **Private by default:** tool arguments are redacted before they reach hooks, audit sinks,
+  or telemetry; fingerprints can be keyed with HMAC; events are deep, immutable snapshots.
+- **Temporal patterns:** sliding time and event windows and inactivity detection on event
+  time, with bounded per-scope memory.
 - **Customizable:** ABCs for patterns, stores, and sinks; inject every agxai capability,
   plugin, configuration, and exporter.
 - **Durable history:** LangGraph BaseStore adapter and PostgreSQL/Redis reference stores;
@@ -132,14 +138,17 @@ or your host application.
 | `event_frequency` | Total occurrences of each event identity. |
 
 Policies select thresholds, priorities, per-policy cooldowns, once-only behavior, and
-intervention kinds. Configure the built-in pattern classes or subclass the `Pattern` ABC.
+intervention kinds. Configure the built-in pattern classes, add `SlidingWindowPattern` (for
+example three failures within five minutes) or `InactivityPattern` (no progress for ten
+minutes), or subclass the `Pattern` ABC.
 
 ## Integrations and customization
 
 | Surface | Available customization |
 | --- | --- |
-| LangChain | Scope, block kinds, sync/async decision hook, formatter, middleware name. |
-| LangGraph | Host-owned routing/checkpoints, event adapters, BaseStore namespace and TTL. |
+| LangChain | Scope, block kinds, sync/async decision hook, formatter, argument privacy, middleware name. |
+| LangGraph | Host-owned routing/checkpoints, node guard, event adapters, BaseStore namespace and TTL. |
+| Privacy | `ArgumentPrivacy`: capture on/off, custom `ArgumentRedactor` or extra sensitive keys, HMAC fingerprint key. |
 | agxai | Config, registry, identity, plugins, custom capture, store, exporter, attribution, explanation, disclosure and capture policies. |
 | Audit | Async `AuditSink`, in-memory sink, `CompositeAuditSink` fan-out, and `AgxaiAuditSink` for semantic decisions. |
 | Metrics | `OpenTelemetryMetricsSink` counts decisions on any `MeterProvider` (`otel` extra). |
@@ -151,9 +160,10 @@ agxai is used for provenance and explanations; BehaviorWeave owns behavioral dec
 
 ## Examples and Agent Skills
 
-The [twenty async examples](https://github.com/smuniharish/behaviorweave/tree/master/examples)
+The [twenty-three async examples](https://github.com/smuniharish/behaviorweave/tree/master/examples)
 cover middleware, MCP, graph loops, Swarm, Deep Agents, concurrent runs, durable databases,
-agxai semantic audit, OpenTelemetry traces and metrics, and batch replay. Configure model credentials through environment
+agxai semantic audit, OpenTelemetry traces and metrics, batch replay, graph node guards,
+argument privacy, and time-window and inactivity patterns. Configure model credentials through environment
 variables; database/OTel examples support local Podman services.
 
 The [Agent Skills](https://github.com/smuniharish/behaviorweave/tree/master/behaviorweave-skills)

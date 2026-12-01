@@ -1,10 +1,10 @@
 ---
 name: behaviorweave
-description: "Integrate, configure, test, and debug BehaviorWeave in LangChain, LangGraph, Deep Agents, and MCP applications. Use when agents repeat tool calls, loop on nodes, accumulate failures or retries, delegate repeatedly, or hand work back and forth; add explicit nudge, escalation, human-review, pause, or stop policies. Also use for agxai provenance audits, middleware halts, thresholds, cooldowns, and once-only rules. Not for model-based behavior classification or generic monitoring. For new storage, pattern, or audit implementations use behaviorweave-extend."
+description: "Integrate, configure, test, and debug BehaviorWeave in LangChain, LangGraph, Deep Agents, and MCP applications. Use when agents repeat tool calls, loop on nodes, accumulate failures or retries, delegate repeatedly, or hand work back and forth; detect failure bursts in a time window or stalled work; add explicit nudge, escalation, human-review, pause, or stop policies. Also use for agxai provenance audits, middleware halts, thresholds, cooldowns, and once-only rules. Not for model-based behavior classification or generic monitoring. For new storage, pattern, or audit implementations use behaviorweave-extend."
 license: Apache-2.0
-compatibility: Python 3.12 through 3.15 with behaviorweave 1.1.x. Setup checks run offline in the application's environment.
+compatibility: Python 3.12 through 3.15 with behaviorweave 1.2 or newer 1.x. Setup checks run offline in the application's environment.
 metadata:
-  version: "1.1.1"
+  version: "1.2.0"
   documentation: "https://behaviorweave.readthedocs.io"
 ---
 
@@ -25,11 +25,16 @@ applies them; the engine never secretly controls execution.
    - `failure_streak`, `retry_streak`, `success_streak`: consecutive outcomes.
    - `delegation_streak`: repeated delegation to one target.
    - `oscillation`: back-and-forth handoffs/delegations.
-   - `event_frequency`: per-identity total budget.
+   - `event_frequency`: per-identity total budget, bounded by `max_identities`.
+   - `SlidingWindowPattern`: hits within a time `duration` and/or the last `size` events.
+   - `InactivityPattern`: timeout periods since the last progress event; needs host
+     `BehaviorEvent.heartbeat` events, and a policy `cooldown`.
 4. Define `PolicyRule`s with explicit thresholds, priorities, cooldowns, and once-only rules.
 5. Wire the host:
    - LangChain/Deep Agents: `BehaviorWeaveMiddleware(engine)` in `middleware`.
-   - LangGraph: await `engine.process(adapter.node(...))`; route on the returned decision.
+   - LangGraph: wrap nodes with `BehaviorWeaveNodeGuard(engine, on_block=...).wrap(node)`,
+     or await `engine.process(adapter.node(...))` and route on the decision. Nodes are
+     never observed automatically.
    - MCP: await processing inside async tool handlers.
    - agxai: `BehaviorWeaveObservability` or `AgxaiEventAdapter` for captured events;
      `AgxaiAuditSink` for semantic intervention records.
@@ -53,8 +58,14 @@ applies them; the engine never secretly controls execution.
   `await middleware.release(scope)` explicitly lifts a halt before resuming.
 - **Error visibility.** Invalid components/configuration raise `PolicyConfigurationError`;
   backend and hook failures propagate. Never replace them with no-op decisions.
-- **Data boundaries.** Arguments are fingerprinted for identity but remain in event metadata
-  for audit. Redact secrets before creating events.
+- **Data boundaries.** Tool arguments are redacted before they are recorded; fingerprints
+  hash the originals. Configure `ArgumentPrivacy` (extra keys, custom `ArgumentRedactor`,
+  `capture=False`, `fingerprint_key`) and pass it as `argument_privacy=` to the middleware
+  and adapters. Other metadata is recorded as given.
+- **Command results.** Guidance is appended to the `ToolMessage` inside a tool's `Command`;
+  a `Command` without one logs a warning instead.
+- **Routing from a guard.** `on_block` may return `Command(goto=...)`, but static edges still
+  run; prefer a state update read by a conditional edge.
 - **Extension boundaries.** Subclass ABCs; configure public APIs, never patch installed code.
 - **agxai customization.** Pass the host's config, registry, IDs, plugins, custom capture,
   store, exporter, attribution, explanation, disclosure policy, and capture policy through

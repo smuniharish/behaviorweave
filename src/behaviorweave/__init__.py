@@ -27,16 +27,31 @@ from .interventions import (
 from .patterns import (
     ConsecutivePattern,
     FrequencyPattern,
+    InactivityPattern,
     OscillationPattern,
     Pattern,
     PatternObservation,
+    SlidingWindowPattern,
     StreakPattern,
     built_in_patterns,
 )
 from .policies import PolicyEngine, PolicyRule
+from .privacy import (
+    DEFAULT_SECRET_PATTERNS,
+    DEFAULT_SENSITIVE_KEYS,
+    REDACTED,
+    ArgumentPrivacy,
+    ArgumentRedactor,
+    SensitiveKeyRedactor,
+)
 from .state import BehaviorState, BehaviorStateStore, InMemoryBehaviorStateStore
 
 __all__ = [
+    "DEFAULT_SECRET_PATTERNS",
+    "DEFAULT_SENSITIVE_KEYS",
+    "REDACTED",
+    "ArgumentPrivacy",
+    "ArgumentRedactor",
     "AuditRecord",
     "AuditSink",
     "BehaviorEngine",
@@ -52,6 +67,7 @@ __all__ = [
     "FrequencyPattern",
     "InMemoryAuditSink",
     "InMemoryBehaviorStateStore",
+    "InactivityPattern",
     "Intervention",
     "InterventionDecision",
     "InterventionType",
@@ -62,6 +78,8 @@ __all__ = [
     "PolicyConfigurationError",
     "PolicyEngine",
     "PolicyRule",
+    "SensitiveKeyRedactor",
+    "SlidingWindowPattern",
     "StateStoreError",
     "StreakPattern",
     "__version__",
