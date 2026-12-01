@@ -91,6 +91,7 @@ A guarded transcript looks like this:
 | `track_outcomes` | `True` | Record tool results as `success` or `failure` outcomes. |
 | `on_decision` | `None` | Sync or async hook receiving every decision and its event; raise from it, or call `interrupt()`, to stop or pause the run. |
 | `formatter` | `default_guidance` | Renders a decision as text for the model. |
+| `argument_privacy` | redact sensitive keys | How tool arguments are recorded and fingerprinted; see [Argument privacy](../guide/concepts/events.md#argument-privacy). |
 | `name` | class name | Set when one agent uses several instances. |
 
 ### Human approval
@@ -201,8 +202,17 @@ refusing the scope's tool calls, resume without releasing the halt.
 - **Interrupts.** LangGraph interrupts and parent-graph commands raised inside a tool
   propagate unchanged and are not recorded as outcomes; the outcome is recorded when the
   resumed tool finishes.
-- **`Command` results.** Results that are `Command` objects, such as handoff tools, are
-  returned unchanged. Blocking still applies, which is how you stop runaway handoffs.
+- **`Command` results.** Tools that return a `Command`, such as handoff tools, keep their
+  routing (`goto`, `graph`, `resume`) and every state update. Guidance for an actionable
+  decision is appended to the `ToolMessage` that answers the call inside `Command.update`,
+  whether the update is a state mapping with `messages`, a list of `(channel, value)` pairs,
+  or a message list, and whether messages are objects or dictionaries. Other messages and
+  channels are untouched. If the `Command` carries no answering message, the result is
+  returned unchanged and a warning is logged on the `behaviorweave` logger, since there is no
+  message to deliver the guidance in. Blocking still applies, which is how you stop runaway
+  handoffs.
+- **Guidance.** Guidance from the call decision and from the outcome decision is joined in
+  one message. `noop` decisions add nothing.
 - **Async.** `ainvoke` and `astream` use the same logic through `awrap_tool_call`.
 
 ## LangChainEventAdapter

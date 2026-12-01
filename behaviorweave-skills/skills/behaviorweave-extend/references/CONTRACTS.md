@@ -37,5 +37,13 @@ delivery, scope isolation, and observation consistency.
 ## Audit
 
 Subclass `AuditSink`. The record includes the original event, winning pattern observation,
-state snapshot, and returned decision. Event metadata can contain raw arguments: redact
-before the event enters the engine. Flush/close resources you own, not injected shared clients.
+state snapshot, and returned decision, all deeply immutable. Tool arguments in event metadata
+are already redacted by the event's `ArgumentPrivacy`; other metadata is recorded as given.
+Flush/close resources you own, not injected shared clients.
+
+## Argument redactor
+
+Subclass `ArgumentRedactor` and implement `redact(arguments)`. The input is canonical
+(string-keyed mappings, lists, JSON scalars); return a new mapping without sensitive values.
+Pass it as `ArgumentPrivacy(redactor=...)`. Exceptions are reported as
+`EventValidationError` naming only the exception type.

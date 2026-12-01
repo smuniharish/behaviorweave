@@ -30,7 +30,7 @@ export OPENAI_BASE_URL="https://your-endpoint.example/v1"  # optional
 uv run python examples/01_langchain_agent.py
 ```
 
-Every example except `20_batch_replay.py` makes paid provider calls. `14_concurrency.py` runs one agent per worker
+Every example except `20_batch_replay.py` and `23_temporal_patterns.py` makes paid provider calls. `14_concurrency.py` runs one agent per worker
 (10 by default; set `BEHAVIORWEAVE_CONCURRENCY_CALLS` to change it).
 
 LangGraph Swarm and Deep Agents label assistant messages with the agent's name, which some
@@ -61,6 +61,9 @@ OpenAI-compatible endpoints reject; the multi-agent examples add `OmitMessageNam
 | [`18_langgraph_store.py`](18_langgraph_store.py) | LangGraph BaseStore | Existing application storage, namespace, and TTL. |
 | [`19_agxai_opentelemetry.py`](19_agxai_opentelemetry.py) | agxai + OTel | Captured events, policy audit, decision metrics, and OTLP/HTTP export. |
 | [`20_batch_replay.py`](20_batch_replay.py) | Engine | Batch re-evaluation, fan-out audit, idempotent replay, scope release. |
+| [`21_langgraph_node_guard.py`](21_langgraph_node_guard.py) | LangGraph node guard | Guard graph nodes without changing them; skip a blocked node. |
+| [`22_tool_argument_privacy.py`](22_tool_argument_privacy.py) | LangChain middleware | Redact credentials and personal data from recorded tool arguments. |
+| [`23_temporal_patterns.py`](23_temporal_patterns.py) | Engine | Failure bursts in a time window, inactivity with heartbeats, late events. |
 
 The shared helpers live in [`common.py`](common.py).
 

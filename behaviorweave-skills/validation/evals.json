@@ -13,6 +13,18 @@
   },
   {
     "skill": "behaviorweave",
+    "prompt": "Escalate when a worker fails three times within five minutes, and warn if it makes no progress for ten minutes.",
+    "activate": true,
+    "expected": "Use SlidingWindowPattern with a duration and InactivityPattern with a timeout; send heartbeat events and give the inactivity policy a cooldown."
+  },
+  {
+    "skill": "behaviorweave",
+    "prompt": "Our audit sink shows customer emails and API keys from tool arguments.",
+    "activate": true,
+    "expected": "Configure ArgumentPrivacy with SensitiveKeyRedactor(extra_keys=...) or capture=False, optionally a fingerprint_key, and pass it as argument_privacy to the middleware and adapters."
+  },
+  {
+    "skill": "behaviorweave",
     "prompt": "Use an LLM to classify whether the agent's tone is friendly.",
     "activate": false,
     "expected": "Do not invent a model-based detector; outside the deterministic event-policy scope."

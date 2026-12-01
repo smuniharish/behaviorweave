@@ -7,11 +7,11 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
-from hashlib import sha256
 from uuid import uuid4
 
-from ._util import canonical, dumps, freeze
+from ._util import canonical, freeze
 from .errors import EventValidationError
+from .privacy import DEFAULT_ARGUMENT_PRIVACY, ArgumentPrivacy
 
 __all__ = ["BehaviorEvent", "EventType", "Outcome"]
 
@@ -31,6 +31,8 @@ class EventType(StrEnum):
     """A unit of work finished with an [`Outcome`][behaviorweave.Outcome]."""
     RETRY = "retry"
     """A unit of work is being retried."""
+    HEARTBEAT = "heartbeat"
+    """A periodic signal that lets time-based patterns observe the passage of time."""
     CUSTOM = "custom"
     """Application-defined activity."""
 
@@ -131,33 +133,45 @@ class BehaviorEvent:
         run_id: str | None = None,
         metadata: Mapping[str, object] | None = None,
         provenance_ref: str | None = None,
+        privacy: ArgumentPrivacy | None = None,
     ) -> BehaviorEvent:
         """Create a `tool_call` event with a deterministic argument fingerprint.
 
-        The fingerprint combines the tool name with a SHA-256 digest of the canonical
-        arguments, so equivalent mappings match regardless of key order, arbitrary argument
-        values never fail to fingerprint, and raw argument values are not used as identities.
+        The fingerprint combines the tool name with a digest of the canonical arguments, so
+        equivalent mappings match regardless of key order, arbitrary argument values never
+        fail to fingerprint, and argument values are never used as identities. The arguments
+        are recorded as ``metadata["arguments"]`` only after ``privacy`` has redacted them.
 
         Args:
             tool_name: Name of the invoked tool.
-            arguments: Tool arguments. They are also recorded as ``metadata["arguments"]``.
+            arguments: Tool arguments. Only their fingerprint and redacted form are kept.
             scope: Non-empty behavior isolation boundary.
             event_id: Stable identifier for idempotent delivery; a UUID when omitted.
             timestamp: Timezone-aware event time; now (UTC) when omitted.
             thread_id: Optional framework thread identifier.
             run_id: Optional framework run identifier.
-            metadata: Additional context merged with the recorded arguments.
+            metadata: Additional context. A caller-supplied ``"arguments"`` entry is replaced
+                by the redacted arguments, or dropped when capture is disabled.
             provenance_ref: Optional opaque provenance reference.
+            privacy: How arguments are recorded and fingerprinted. Defaults to
+                [`ArgumentPrivacy()`][behaviorweave.ArgumentPrivacy], which redacts
+                credentials and personal identifiers.
 
         Returns:
             The normalized tool-call event.
 
         Raises:
-            EventValidationError: If ``tool_name`` is empty or another field is invalid.
+            EventValidationError: If ``tool_name`` is empty, redaction fails, or another field
+                is invalid.
         """
         if not isinstance(tool_name, str) or not tool_name.strip():
             raise EventValidationError("tool_name must be a non-empty string")
+        policy = privacy if privacy is not None else DEFAULT_ARGUMENT_PRIVACY
         args = dict(arguments or {})
+        recorded = policy.record(args)
+        context = {key: value for key, value in (metadata or {}).items() if key != "arguments"}
+        if recorded is not None:
+            context["arguments"] = recorded
         return cls(
             EventType.TOOL_CALL,
             scope=scope,
@@ -166,9 +180,9 @@ class BehaviorEvent:
             thread_id=thread_id,
             run_id=run_id,
             tool_name=tool_name,
-            metadata={**(metadata or {}), "arguments": args},
+            metadata=context,
             provenance_ref=provenance_ref,
-            fingerprint=_tool_fingerprint(tool_name, args),
+            fingerprint=policy.fingerprint(tool_name, args),
         )
 
     @classmethod
@@ -215,6 +229,38 @@ class BehaviorEvent:
             outcome=outcome,
             metadata=dict(metadata or {}),
             provenance_ref=provenance_ref,
+        )
+
+    @classmethod
+    def heartbeat(
+        cls,
+        *,
+        scope: str,
+        event_id: str | None = None,
+        timestamp: datetime | None = None,
+        metadata: Mapping[str, object] | None = None,
+    ) -> BehaviorEvent:
+        """Create a `heartbeat` event that only marks the passage of time in ``scope``.
+
+        Time-based patterns such as [`InactivityPattern`][behaviorweave.InactivityPattern]
+        evaluate only when an event arrives. Schedule heartbeats from the host, for example
+        with a periodic task, to detect inactivity while a scope is otherwise silent.
+
+        Args:
+            scope: Non-empty behavior isolation boundary.
+            event_id: Stable identifier for idempotent delivery; a UUID when omitted.
+            timestamp: Timezone-aware event time; now (UTC) when omitted.
+            metadata: Optional context associated with the heartbeat.
+
+        Returns:
+            The normalized heartbeat event.
+        """
+        return cls(
+            EventType.HEARTBEAT,
+            scope=scope,
+            timestamp=timestamp if timestamp is not None else _now(),
+            event_id=event_id if event_id is not None else _new_id(),
+            metadata=dict(metadata or {}),
         )
 
     def identity(self) -> str:
@@ -271,8 +317,3 @@ def _coerce[E: StrEnum](enum: type[E], value: object, name: str) -> E:
     except ValueError:
         allowed = ", ".join(member.value for member in enum)
         raise EventValidationError(f"{name} must be one of: {allowed}; got {value!r}") from None
-
-
-def _tool_fingerprint(tool_name: str, arguments: Mapping[str, object]) -> str:
-    digest = sha256(dumps(canonical(arguments)).encode()).hexdigest()
-    return f"{tool_name}#{digest[:32]}"

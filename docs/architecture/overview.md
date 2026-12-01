@@ -51,9 +51,10 @@ host does about it*:
   wins, chosen by priority, terminal kind, count, and declaration order.
 - **You pay only for what you use.** Only patterns referenced by a policy are evaluated;
   unused patterns cost nothing and keep no state.
-- **Privacy boundaries are explicit.** Tool identities use a SHA-256 argument digest.
-  Raw arguments can remain in event metadata and audit records; redact them at the host
-  boundary. Private model reasoning is never captured.
+- **Privacy boundaries are explicit.** Tool identities use a SHA-256 (or keyed HMAC)
+  argument digest, and tool arguments are redacted when the event is built, before any
+  hook, sink, or exporter sees them. Events are deep, immutable snapshots. Private model
+  reasoning is never captured.
 - **Integrations use public framework APIs.** LangChain, LangGraph, and agxai are
   integrated at their public boundaries without monkey-patching, and LangGraph Swarm and Deep
   Agents remain optional.

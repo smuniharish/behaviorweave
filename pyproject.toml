@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "behaviorweave"
-version = "1.1.1"
+version = "1.2.0"
 description = "Deterministic behavioral policies and interventions for LangGraph and LangChain agents."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -46,7 +46,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-otel = ["opentelemetry-api>=1.45.2,<2"]
+otel = ["opentelemetry-api>=1.45.3,<2"]
 
 [project.urls]
 Homepage = "https://github.com/smuniharish/behaviorweave"
@@ -61,7 +61,7 @@ test = [
   "hypothesis>=6.170.27",
   "langchain[mcp]>=1.5.2,<2",
   "mcp>=2.3.0,<3",
-  "opentelemetry-sdk>=1.45.2,<2",
+  "opentelemetry-sdk>=1.45.3,<2",
   "pytest>=9.2.0",
   "pytest-asyncio>=1.5.0",
   "pytest-cov>=7.1.0",
@@ -86,7 +86,7 @@ examples = [
   "langgraph-checkpoint-postgres>=3.2.1,<4",
   "langgraph-swarm>=0.1.0,<1",
   "mcp>=2.3.0,<3",
-  "opentelemetry-exporter-otlp-proto-http>=1.45.2,<2",
+  "opentelemetry-exporter-otlp-proto-http>=1.45.3,<2",
   "psycopg[binary,pool]>=3.3.9,<4",
   "psycopg-pool>=3.3.3,<4",
   "redis>=8.2.0,<9",

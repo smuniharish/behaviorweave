@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from uuid import uuid4
 
 from ...events import BehaviorEvent, EventType, Outcome
+from ...privacy import ArgumentPrivacy
 
 __all__ = ["LangChainEventAdapter"]
 
@@ -18,7 +19,14 @@ class LangChainEventAdapter:
     [`BehaviorEngine.process`][behaviorweave.BehaviorEngine.process]. To guard a
     ``create_agent`` agent with no extra code, use
     [`BehaviorWeaveMiddleware`][behaviorweave.integrations.langchain.BehaviorWeaveMiddleware].
+
+    Args:
+        argument_privacy: How tool arguments are recorded and fingerprinted. Defaults to
+            [`ArgumentPrivacy()`][behaviorweave.ArgumentPrivacy].
     """
+
+    def __init__(self, *, argument_privacy: ArgumentPrivacy | None = None) -> None:
+        self.argument_privacy = argument_privacy
 
     def tool_start(
         self,
@@ -29,7 +37,13 @@ class LangChainEventAdapter:
         event_id: str | None = None,
     ) -> BehaviorEvent:
         """Return a `tool_call` event for a tool that is about to run."""
-        return BehaviorEvent.tool_call(tool_name, arguments, scope=scope, event_id=event_id)
+        return BehaviorEvent.tool_call(
+            tool_name,
+            arguments,
+            scope=scope,
+            event_id=event_id,
+            privacy=self.argument_privacy,
+        )
 
     def tool_end(
         self, *, scope: str, tool_name: str | None = None, event_id: str | None = None

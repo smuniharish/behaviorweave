@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import copy
 import json
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from threading import Lock
 from typing import Any
@@ -170,8 +169,8 @@ class BehaviorStateStore(ABC):
     - make `update` atomic per key: concurrent updates of one key are serialized, across every
       process that shares the backend. Optimistic implementations may invoke ``fn`` more than
       once, but must commit only the result of the final invocation;
-    - return states that are independent of the stored ones, so that mutating a returned
-      state's metadata never changes what is stored;
+    - return states equal to the ones stored; states are deeply immutable, so a store never
+      has to copy them;
     - never return an expired state, when the store supports expiry.
     """
 
@@ -258,8 +257,7 @@ class InMemoryBehaviorStateStore(BehaviorStateStore):
     async def get(self, key: str) -> BehaviorState | None:
         """Return the state stored under ``key``, or ``None`` when absent or expired."""
         with self._lock:
-            state = self._load(key)
-            return _detach(state) if state is not None else None
+            return self._load(key)
 
     async def update(
         self, key: str, fn: Callable[[BehaviorState | None], BehaviorState]
@@ -271,12 +269,11 @@ class InMemoryBehaviorStateStore(BehaviorStateStore):
         """
         with self._lock:
             current = self._load(key)
-            updated = fn(_detach(current) if current is not None else None)
+            updated = fn(current)
             if not isinstance(updated, BehaviorState):
                 raise StateStoreError("update function must return a BehaviorState")
-            stored = _detach(updated)
-            self._store(key, stored)
-            return _detach(stored)
+            self._store(key, updated)
+            return updated
 
     async def put(self, key: str, state: BehaviorState) -> None:
         """Store ``state`` under ``key``, replacing any existing state.
@@ -287,7 +284,7 @@ class InMemoryBehaviorStateStore(BehaviorStateStore):
         if not isinstance(state, BehaviorState):
             raise StateStoreError("state must be a BehaviorState")
         with self._lock:
-            self._store(key, _detach(state))
+            self._store(key, state)
 
     async def delete(self, key: str) -> None:
         """Remove the state stored under ``key``, if any."""
@@ -359,13 +356,6 @@ class InMemoryBehaviorStateStore(BehaviorStateStore):
         for key in expired:
             del self._states[key]
         return len(expired)
-
-
-def _detach(state: BehaviorState) -> BehaviorState:
-    """Isolate the only field that may hold caller-mutable nested values."""
-    if not state.metadata:
-        return state
-    return replace(state, metadata=copy.deepcopy(dict(state.metadata)))
 
 
 def _utc_now() -> datetime:

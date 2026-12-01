@@ -1,7 +1,9 @@
 # Events
 
 A [`BehaviorEvent`](../../api/index.md#behaviorweave.BehaviorEvent) is an immutable, normalized observation of
-something your agent did. Every pattern, policy, and decision in BehaviorWeave works on
+something your agent did. Events are deep snapshots: nested metadata is frozen into read-only
+mappings and tuples when the event is created, so later changes to the source objects, or
+attempts to mutate the event through callbacks and audit sinks, never alter it. Every pattern, policy, and decision in BehaviorWeave works on
 events, so a single model covers tool calls, graph nodes, outcomes, retries, handoffs, and
 delegations from any framework.
 
@@ -15,6 +17,7 @@ delegations from any framework.
 | `delegation` | An agent delegates work to another agent. | `agent_name`, `target_agent` |
 | `outcome` | A unit of work finishes. | `outcome`, optionally `tool_name` or `node_name` |
 | `retry` | A unit of work is retried. | optionally `tool_name` |
+| `heartbeat` | Time passes in a scope; sent by the host. | none |
 | `custom` | Anything else your application wants to track. | your choice |
 
 Build events with the constructor or with the factories:
@@ -62,8 +65,9 @@ print(failed.identity())  # search:failure
 ```
 
 `BehaviorEvent.tool_call` derives the fingerprint from the tool name and a SHA-256 digest of
-the canonical arguments. Equivalent arguments always match, regardless of key order, and the
-fingerprint never contains raw argument values:
+the canonical arguments (an HMAC-SHA256 digest when
+[argument privacy](#argument-privacy) sets a `fingerprint_key`). Equivalent arguments always
+match, regardless of key order, and the fingerprint never contains raw argument values:
 
 ```python
 first = BehaviorEvent.tool_call("search", {"q": "x", "page": 1}, scope="s")
@@ -74,6 +78,76 @@ assert "page" not in first.fingerprint
 
 Arguments of any type can be fingerprinted: sets, tuples, dates, Pydantic models, and
 arbitrary objects are canonicalized deterministically.
+
+## Argument privacy
+
+Tool arguments often carry credentials and personal data, and a `tool_call` event reaches
+callbacks, audit sinks, state stores, and telemetry. Arguments are therefore recorded in
+`metadata["arguments"]` only after redaction. By default,
+[`SensitiveKeyRedactor`](../../api/index.md#behaviorweave.SensitiveKeyRedactor) replaces
+with `[REDACTED]`:
+
+- the value of every key whose normalized name is, or ends with, a sensitive name such as
+  `password`, `api_key`, `token`, `authorization`, `cookie`, `secret`, `ssn`, or
+  `card_number` (see
+  [`DEFAULT_SENSITIVE_KEYS`](../../api/index.md#behaviorweave.DEFAULT_SENSITIVE_KEYS)),
+  at any depth, including whole nested values;
+- any string that contains a credential: `Bearer`/`Basic`/`Digest` headers, JSON Web Tokens,
+  `sk-` keys, GitHub and Slack tokens, AWS access key IDs, and PEM private keys.
+
+```python
+login = BehaviorEvent.tool_call(
+    "login",
+    {
+        "user": "ana",
+        "password": "hunter2",
+        "headers": {"X-Trace": "Bearer abcdefgh12345678"},
+    },
+    scope="s",
+)
+recorded = login.metadata["arguments"]
+print(recorded["user"], recorded["password"])  # ana [REDACTED]
+print(recorded["headers"]["X-Trace"])  # [REDACTED]
+```
+
+Configure privacy with
+[`ArgumentPrivacy`](../../api/index.md#behaviorweave.ArgumentPrivacy): add your own
+sensitive fields with `extra_keys`, replace the redactor with any
+[`ArgumentRedactor`](../../api/index.md#behaviorweave.ArgumentRedactor), turn capture off
+entirely, or set a `fingerprint_key`:
+
+```python
+from behaviorweave import ArgumentPrivacy, SensitiveKeyRedactor
+
+privacy = ArgumentPrivacy(
+    redactor=SensitiveKeyRedactor(extra_keys={"email", "phone"}),
+    fingerprint_key=b"load-this-from-your-secret-manager",
+)
+signup = BehaviorEvent.tool_call(
+    "signup", {"email": "ana@example.com"}, scope="s", privacy=privacy
+)
+print(signup.metadata["arguments"])  # {'email': '[REDACTED]'}
+
+hidden = BehaviorEvent.tool_call(
+    "signup",
+    {"email": "ana@example.com"},
+    scope="s",
+    privacy=ArgumentPrivacy(capture=False),
+)
+print("arguments" in hidden.metadata)  # False
+```
+
+Fingerprints always hash the original arguments, so calls that differ only in a redacted
+value keep distinct identities and repetition detection is unaffected by redaction. A plain
+SHA-256 fingerprint can be matched against guessed arguments, which matters for low-entropy
+secrets such as PINs; with a `fingerprint_key` it cannot. Use the same key in every process
+that shares a state store. Redaction failures raise `EventValidationError` without any
+argument value in the message.
+
+Pass the same object to the integrations that build events for you:
+`BehaviorWeaveMiddleware(engine, argument_privacy=privacy)`,
+`LangChainEventAdapter(argument_privacy=privacy)`, and
+`LangGraphEventAdapter(argument_privacy=privacy)`.
 
 ## Idempotent delivery
 
@@ -140,7 +214,6 @@ JSON-native is canonicalized rather than raising:
 print(call.to_dict()["event_type"])  # tool_call
 ```
 
-!!! warning "Keep secrets out of events"
-    Event metadata is application context, not a vault. Never put credentials, tokens, or
-    private model reasoning in `metadata`. Tool arguments are recorded in
-    `metadata["arguments"]`; redact sensitive arguments before reporting the event.
+!!! warning "Keep secrets out of event metadata"
+    Argument privacy covers tool arguments only. Other `metadata` you attach is recorded as
+    given, so never put credentials, tokens, or private model reasoning there.

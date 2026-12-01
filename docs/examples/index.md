@@ -1,8 +1,8 @@
 # Live examples
 
 The [`examples/`](https://github.com/smuniharish/behaviorweave/tree/master/examples)
-directory contains twenty single-file examples. All but the batch replay drive a **real,
-provider-backed chat model** and apply BehaviorWeave at a real runtime boundary. Model wording varies between
+directory contains twenty-three single-file examples. All but the batch replay and the
+temporal patterns drive a **real, provider-backed chat model** and apply BehaviorWeave at a real runtime boundary. Model wording varies between
 runs; BehaviorWeave's guidance lines (`[BehaviorWeave:<kind>] ...`) are deterministic.
 
 ## Configure a model
@@ -39,7 +39,8 @@ environment variables and are never written anywhere.
     ```
 
 !!! info "Cost"
-    Every example makes paid provider calls. `14_concurrency.py` runs one agent per worker,
+    Every example except `20_batch_replay.py` and `23_temporal_patterns.py` makes paid
+    provider calls. `14_concurrency.py` runs one agent per worker,
     10 by default; set `BEHAVIORWEAVE_CONCURRENCY_CALLS` to change the load.
 
 !!! note "Endpoint compatibility"
@@ -71,6 +72,9 @@ environment variables and are never written anywhere.
 | `18_langgraph_store.py` | LangGraph BaseStore | Existing storage, namespace, and TTL. |
 | `19_agxai_opentelemetry.py` | agxai + OTel | Execution spans and decision metrics exported via OTLP/HTTP. |
 | `20_batch_replay.py` | Engine | Batch re-evaluation, fan-out audit, idempotent replay, and scope release. |
+| `21_langgraph_node_guard.py` | LangGraph node guard | Guard graph nodes without changing them, and skip a blocked node. |
+| `22_tool_argument_privacy.py` | LangChain middleware | Redact credentials and personal data from recorded tool arguments. |
+| `23_temporal_patterns.py` | Engine | Failure bursts in a time window, inactivity with heartbeats, and late events. |
 
 ## What a run looks like
 

@@ -10,8 +10,17 @@
 - `await engine.flush()`, `await engine.close()`, async context manager.
 - `PolicyRule(policy_id, pattern_id, threshold, intervention, ...)`: use keyword arguments
   for optional priority, cooldown, once-only, severity, and message settings.
-- `BehaviorEvent.tool_call(name, arguments=None, *, scope=..., ...)` and node/outcome,
-  retry, handoff, delegation factories.
+- `BehaviorEvent.tool_call(name, arguments=None, *, scope=..., privacy=None, ...)` and
+  node/outcome, retry, handoff, delegation, and `heartbeat(*, scope, timestamp=None)`
+  factories. Events are deeply immutable.
+- `ArgumentPrivacy(*, capture=True, redactor=SensitiveKeyRedactor(), fingerprint_key=None)`;
+  `SensitiveKeyRedactor(sensitive_keys=DEFAULT_SENSITIVE_KEYS, *, extra_keys=(),
+  secret_patterns=DEFAULT_SECRET_PATTERNS, replacement="[REDACTED]")`.
+- Pattern classes: `ConsecutivePattern`, `StreakPattern`, `OscillationPattern`,
+  `FrequencyPattern(..., max_identities=256, expire_after=None)`,
+  `SlidingWindowPattern(pattern_id, event_types, *, outcomes=frozenset(), duration=None,
+  size=None, max_entries=256)`, `InactivityPattern(pattern_id, *, timeout,
+  progress_types, progress_outcomes=frozenset())`, and `built_in_patterns()`.
 - `decision.actionable`, `.duplicate`, `.suppressed`, `.intervention`, `.explanation`.
 - `decision.to_dict()` / `InterventionDecision.from_dict(data)` round-trip decisions.
 
@@ -21,7 +30,8 @@
 - `BehaviorStateStore`: async `get`, `update(key, fn)`, `put`, `delete`, `delete_scope(scope)`;
   optional `close`.
 - `AuditSink`: async `write(record)`; optional `flush`, `close`.
-- `InMemoryAuditSink.records` inspects audit; async `clear` resets it.
+- `ArgumentRedactor`: `redact(arguments) -> Mapping`.
+- `InMemoryAuditSink(*, max_records=None).records` inspects audit; async `clear` resets it.
 - `CompositeAuditSink(*sinks)` delivers to every sink and raises the first failure.
 - `InMemoryBehaviorStateStore(ttl=None, *, clock=None)`: async `clear()` and
   `purge_expired`, in addition to the store contract.
@@ -34,12 +44,18 @@ it more than once. Keep state keys opaque.
 `behaviorweave.integrations.langchain` exports:
 
 - `BehaviorWeaveMiddleware(engine, *, scope=None, block_on=..., track_outcomes=True,
-  on_decision=None, formatter=None, name=None)`.
+  on_decision=None, formatter=None, argument_privacy=None, name=None)`.
 - `await middleware.halted(scope)` and `await middleware.release(scope)`.
 - `LangChainEventAdapter` and `default_guidance`.
 
-`behaviorweave.integrations.langgraph` exports `LangGraphEventAdapter` and
-`LangGraphBehaviorStateStore(store, *, namespace=("behaviorweave", "state"), ttl=None)`.
+`behaviorweave.integrations.langgraph` exports:
+
+- `BehaviorWeaveNodeGuard(engine, *, scope=None, block_on=(STOP, PAUSE), on_block=None,
+  on_decision=None, track_outcomes=True)`; `guard.wrap(node, *, name=None)` returns a sync
+  or async node. Without `on_block`, a blocked node raises `NodeBlockedError`.
+- `LangGraphEventAdapter(*, argument_privacy=None)`.
+- `LangGraphBehaviorStateStore(store, *, namespace=("behaviorweave", "state"), ttl=None)`.
+
 The latter serializes updates only within one adapter instance; host owns backend lifecycle.
 
 `behaviorweave.integrations.agxai` exports:
