@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from agxai import DecisionFactor, XAIRuntime
+from agxai import DecisionFactorInput, DecisionInput, EvidenceInput, XAIRuntime
 
 from ...audit import AuditSink
 from ...errors import PolicyConfigurationError
@@ -52,25 +52,31 @@ class AgxaiAuditSink(AuditSink):
         if intervention.pattern is not None:
             metadata["pattern"] = intervention.pattern
         evidence = await self.runtime.record_evidence(
-            "behavior_pattern",
-            summary=intervention.reason or None,
-            content_reference=None if explanation is None else explanation.provenance_ref,
-            metadata=metadata,
+            EvidenceInput(
+                evidence_type="behavior_pattern",
+                summary=intervention.reason or None,
+                content_reference=None if explanation is None else explanation.provenance_ref,
+                metadata=metadata,
+            ),
             run=run,
         )
-        factors: list[DecisionFactor] = []
+        factors: list[DecisionFactorInput] = []
         if explanation is not None:
             factors.append(
-                DecisionFactor(name="count", value=explanation.count, evidence_ids=[evidence.id])
+                DecisionFactorInput(
+                    name="count", value=explanation.count, evidence_ids=(evidence.id,)
+                )
             )
             if explanation.threshold is not None:
-                factors.append(DecisionFactor(name="threshold", value=explanation.threshold))
+                factors.append(DecisionFactorInput(name="threshold", value=explanation.threshold))
         await self.runtime.record_decision(
-            intervention.kind.value,
-            decision_type="behavior_intervention",
-            evidence_ids=[evidence.id],
-            factors=factors,
-            policy_references=[] if intervention.policy is None else [intervention.policy],
-            metadata=metadata,
+            DecisionInput(
+                selected_action=intervention.kind.value,
+                decision_type="behavior_intervention",
+                evidence_ids=(evidence.id,),
+                factors=tuple(factors),
+                policy_references=() if intervention.policy is None else (intervention.policy,),
+                metadata=metadata,
+            ),
             run=run,
         )
