@@ -90,11 +90,21 @@ print(kinds)  # ['noop', 'noop', 'noop', 'warning']
 A frequency pattern keeps one counter per identity, and tool-call identities include the
 argument fingerprint, so a long-lived scope with high-cardinality arguments would otherwise
 grow without limit. [`FrequencyPattern`](../../api/index.md#behaviorweave.FrequencyPattern)
-therefore keeps at most `max_identities` identities per scope (256 by default; `None` removes
-the limit). When a new identity would exceed the limit, the least recently seen identity is
-evicted; if it occurs again, it starts counting from 1. Set `expire_after` to also forget an
-identity after a period without occurrences, measured in event time; a later occurrence
-starts again at 1.
+therefore keeps at most `max_identities` identities per scope (256 by default). When a new
+identity would exceed the limit, the least recently seen identity is evicted (ties are broken
+by identity, so eviction is deterministic). Set `expire_after` to also forget an identity
+after a period without occurrences, measured in event time relative to the newest event in
+the scope. A forgotten identity loses its count, cooldowns, and once-only history; if it
+occurs again, it starts counting from 1.
+
+With a limit or an expiry, all identities of a scope live in **one** state, and every event
+updates it with a single atomic store update. Counting, eviction, and expiry therefore stay
+consistent when several processes share a store: no count is lost, no evicted identity is
+resurrected, and no state is orphaned, on any store that meets the `update` contract. Event
+IDs are deduplicated across the whole scope. The state's size grows with the limit, and so
+does the cost of each update (see [benchmarks](../../benchmarks.md)), so keep the limit near
+the number of identities a policy must remember. With `max_identities=None` and no
+`expire_after`, each identity has its own state and the number of states is unbounded.
 
 ```python
 from datetime import UTC, datetime, timedelta
@@ -111,9 +121,8 @@ calls = FrequencyPattern(
 
 Choose the limit above the number of distinct identities a policy must remember at once:
 eviction and expiry reset an identity's count, which can delay a policy on that identity.
-The built-in `event_frequency` pattern uses the defaults. Retention is enforced inside the
-same atomic store update as the count, so it behaves identically on every backend, and
-releasing a scope with `expire_scope` removes everything at once.
+The built-in `event_frequency` pattern uses the defaults. Releasing a scope with
+`expire_scope` removes everything at once.
 
 ## Time-based patterns
 

@@ -10,9 +10,10 @@
 | Guidance missing after a `Command` tool | The `Command` must include a `ToolMessage` for the call; look for the warning on the `behaviorweave` logger. |
 | Guarded node never observed | Only nodes wrapped with `guard.wrap` or that report events are observed. |
 | Graph keeps going after `on_block` routes | Static edges still run; use a conditional edge on a state update instead of `Command(goto=...)`. |
-| Frequency count restarted | Raise `max_identities` or `expire_after`; eviction and expiry restart an identity at 1. |
+| Frequency count restarted | Raise `max_identities` or `expire_after`; eviction and expiry forget an identity, including its cooldowns, and restart it at 1. |
 | Inactivity never fires | Patterns run only on events; send `BehaviorEvent.heartbeat` events periodically. |
-| Secret visible in audit records | Add the key with `ArgumentPrivacy(redactor=SensitiveKeyRedactor(extra_keys=...))`, or set `capture=False`. |
+| Secret visible in audit records | Add the key with `ArgumentPrivacy(redactor=SensitiveKeyRedactor(extra_keys=...))`, or set `capture=False`; check that custom metadata and `provenance_refs` carry no raw arguments. |
+| `EventValidationError: invalid metadata` | Metadata accepts only plain data; convert custom objects with `dataclasses.asdict()` or `model_dump()`. |
 | Unexpected duplicate | Event IDs identify delivery, not argument identity; use a new ID for a new event. |
 | State lost on restart | Use durable storage rather than the in-memory default. |
 | Replicas lose increments | Use cross-process atomic updates, not the LangGraph adapter's instance-local locks. |

@@ -7,8 +7,10 @@ redacts them first: the default ``SensitiveKeyRedactor`` replaces credential fie
 ``api_token`` and credential-shaped strings such as bearer tokens anywhere in the arguments,
 and ``extra_keys`` adds application fields such as ``customer_email``. Fingerprints still
 tell identical calls apart, because they hash the original arguments; an HMAC key makes them
-impossible to match against guessed values. Set ``ArgumentPrivacy(capture=False)`` to record
-no arguments at all.
+impossible to match against guessed values. The key is read from ``FINGERPRINT_KEY`` (hex),
+as a secret manager would provide it, with a random key for a single local run. Set
+``capture=False`` to record no arguments at all, and ``identity=ArgumentIdentity.TOOL_NAME``
+to also keep nothing derived from them. The example never prints the arguments themselves.
 
 Run:
     uv sync --group examples
@@ -17,6 +19,7 @@ Run:
 
 import asyncio
 import json
+import os
 import secrets
 
 from langchain.tools import tool
@@ -30,8 +33,15 @@ from behaviorweave import (
 )
 from common import ask, guarded_agent, repeat_guard_policies
 
+# Demo values only; a real application never hardcodes credentials.
 API_TOKEN = "sk-support-" + "7f3a9c" * 4
 CUSTOMER = "ana.silva@example.com"
+
+
+def fingerprint_key() -> bytes:
+    """Return the shared fingerprint key, or a random one for a single local process."""
+    key = os.environ.get("FINGERPRINT_KEY")
+    return bytes.fromhex(key) if key else secrets.token_bytes(32)
 
 
 @tool
@@ -50,8 +60,8 @@ async def main() -> None:
     engine = BehaviorEngine(policies=repeat_guard_policies(), audit_sink=audit)
     privacy = ArgumentPrivacy(
         redactor=SensitiveKeyRedactor(extra_keys={"customer_email"}),
-        # Load this key from your secret manager; every replica sharing state needs the same key.
-        fingerprint_key=secrets.token_bytes(32),
+        # Every replica sharing state needs the same key.
+        fingerprint_key=fingerprint_key(),
     )
     agent = guarded_agent(engine, [open_ticket], argument_privacy=privacy)
     async with engine:
@@ -62,10 +72,8 @@ async def main() -> None:
             "'support'}. If you are unsure it was opened, open it again with the same values.",
             thread_id="example-22",
         )
-    for message in result["messages"]:
-        if message.type == "tool":
-            print(message.text)
-    print(f"\nFinal answer:\n{result['messages'][-1].text}")
+    calls = sum(message.type == "tool" for message in result["messages"])
+    print(f"Tool calls executed: {calls}")
 
     print("\nRecorded tool calls:")
     for record in audit.records:
@@ -74,6 +82,7 @@ async def main() -> None:
             arguments = json.dumps(event["metadata"]["arguments"], sort_keys=True)
             print(f"  {event['tool_name']} {arguments}")
             print(f"    fingerprint: {event['fingerprint']}")
+            print(f"    decision: {record.decision.intervention.kind.value}")
     exported = "".join(
         record.event.to_json()
         + json.dumps(record.decision.to_dict(), default=str)

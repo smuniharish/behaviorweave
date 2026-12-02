@@ -8,15 +8,17 @@ decides what to do about it; that is the job of policies.
 from __future__ import annotations
 
 import bisect
+import heapq
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+from ._util import EMPTY_MAP
 from .errors import PolicyConfigurationError
 from .events import BehaviorEvent, EventType, Outcome
-from .state import _EVENT_RETENTION, BehaviorState, BehaviorStateStore
+from .state import _EVENT_RETENTION, BehaviorState, BehaviorStateStore, _require_time
 
 __all__ = [
     "ConsecutivePattern",
@@ -100,6 +102,27 @@ class Pattern(ABC):
     @abstractmethod
     async def observe(self, event: BehaviorEvent, store: BehaviorStateStore) -> PatternObservation:
         """Apply ``event`` to the pattern's state in ``store`` and report the observation."""
+
+    async def commit(
+        self,
+        observation: PatternObservation,
+        store: BehaviorStateStore,
+        fn: Callable[[BehaviorState], BehaviorState],
+    ) -> None:
+        """Atomically apply ``fn`` to the history behind ``observation``.
+
+        The engine calls this when a policy selected for ``observation`` is about to fire.
+        ``fn`` checks the policy's cooldown and once-only status in the current history and
+        records the intervention in its ``intervention_history``, ``cooldowns``, and
+        ``emissions`` in one atomic step, so that concurrent events never apply one policy
+        twice. The default applies ``fn`` to the state under ``observation.state_key``,
+        starting from ``observation.state`` when that state has been removed meanwhile.
+        Override it only when the history of one observation lives inside a larger state.
+        """
+        await store.update(
+            observation.state_key,
+            lambda current: fn(current if current is not None else observation.state),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -272,31 +295,36 @@ class OscillationPattern(Pattern):
 class FrequencyPattern(Pattern):
     """Counts every occurrence of each event identity within a scope.
 
-    Unlike streaks, the count does not reset when other events arrive. Each identity is
-    tracked separately per event type, in its own state, so policies on this pattern keep
-    separate cooldowns and history for every identity.
+    Unlike streaks, the count does not reset when other events arrive. Each identity has its
+    own count and its own policy history, so policies on this pattern keep separate cooldowns
+    and once-only records for every identity.
 
     Retention is bounded in two ways, both measured in event time:
 
-    - ``expire_after``: an identity whose latest occurrence is at least this old restarts
-      at 1, and is removed from the scope once another identity's occurrence makes it
-      expire;
+    - ``expire_after``: an identity whose latest occurrence is at least this much older than
+      the newest event the pattern has seen in the scope is forgotten;
     - ``max_identities``: the scope tracks at most this many identities; when a new one
-      arrives, the least recently seen identity is evicted.
+      arrives, the least recently seen identity is evicted, ties going to the smallest
+      identity.
 
-    The tracked identities are kept, ordered by their latest occurrence, in one extra state
-    per scope, which is updated once for every accepted event; eviction and expiration read
-    only its oldest entries and never scan the store. An evicted or expired identity loses its
-    count, cooldowns, and redelivery history: it starts again at 1 if it recurs, and a
-    redelivery of one of its earlier events is counted as a new occurrence. With both limits
-    set to ``None`` the pattern writes no index, and its states are removed only with the
-    scope or by the store's own expiration.
+    With either limit set, every identity of a scope is kept in one state, so each event,
+    eviction, expiration, and policy decision is a single atomic
+    [`BehaviorStateStore.update`][behaviorweave.BehaviorStateStore.update]. Workers sharing a
+    store therefore never lose counts, revive evicted identities, or leave orphaned states,
+    relying on nothing beyond the store's per-key atomicity. The state grows with the number
+    of tracked identities, so keep ``max_identities`` close to what your policies need. A
+    forgotten identity loses its count, cooldowns, and once-only history, and starts again at
+    1 if it recurs. Redelivered events are recognized among the scope's most recent 256
+    events of this pattern.
+
+    With both limits set to ``None``, each identity has its own state, which is never
+    forgotten except with its scope or by the store's own expiration.
 
     Attributes:
         pattern_id: Unique pattern identifier.
         event_types: Event types this pattern observes.
-        expire_after: Idle time after which an identity's count restarts, or ``None`` to keep
-            counting for as long as its state is retained.
+        expire_after: Idle time after which an identity is forgotten, or ``None`` to keep it
+            until it is evicted.
         max_identities: Maximum identities tracked per scope, or ``None`` for no limit.
     """
 
@@ -319,60 +347,215 @@ class FrequencyPattern(Pattern):
         """Increment the occurrence count of ``event``'s identity in its scope."""
         fingerprint = f"{event.event_type.value}/{event.identity()}"
         label = _label(event)
-        expire_after = self.expire_after
 
-        def step(current: BehaviorState | None) -> _Step:
-            if current is None or current.count == 0 or _expired(current, event, expire_after):
-                return _Step(1, False)
-            return _Step(current.count + 1, True)
+        def describe(count: int) -> str:
+            return f"'{label}' occurred {count} {_times(count)}"
 
-        observation = await _observe(
-            self.pattern_id,
-            event,
-            store,
-            _state_key(event.scope, self.pattern_id, fingerprint),
-            fingerprint,
-            step,
-            lambda count: f"'{label}' occurred {count} {_times(count)}",
-        )
-        if observation.accepted and (expire_after is not None or self.max_identities is not None):
-            await self._track(event.scope, fingerprint, observation.state, store)
-        return observation
+        if not self._bounded:
 
-    async def _track(
-        self, scope: str, fingerprint: str, state: BehaviorState, store: BehaviorStateStore
-    ) -> None:
-        """Mark ``fingerprint`` as recently seen, then drop expired and excess identities."""
-        seen = _micros(state.last_seen) if state.last_seen is not None else 0
-        expire_after = self.expire_after
-        limit = self.max_identities
-        removed: list[str] = []
+            def step(current: BehaviorState | None) -> _Step:
+                if current is None or current.count == 0:
+                    return _Step(1, False)
+                return _Step(current.count + 1, True)
 
-        def apply(current: BehaviorState | None) -> BehaviorState:
-            nonlocal removed
-            others = [entry for entry in _index(current) if entry[0] != fingerprint]
-            reference = max(seen, others[-1][1]) if others else seen
-            keep_from = 0
-            if expire_after is not None:
-                cutoff = reference - _micros_of(expire_after)
-                keep_from = bisect.bisect_right(others, cutoff, key=_entry_time)
-            if limit is not None:
-                keep_from = max(keep_from, len(others) - (limit - 1))
-            removed = [identity for identity, _ in others[:keep_from]]
-            kept = others[keep_from:]
-            bisect.insort(kept, (fingerprint, seen), key=_entry_time)
-            return BehaviorState(
-                pattern_id=self.pattern_id,
-                scope=scope,
-                count=len(kept),
-                last_seen=_from_micros(reference),
-                metadata={"identities": [list(entry) for entry in kept]},
-                version=current.version + 1 if current is not None else 1,
+            return await _observe(
+                self.pattern_id,
+                event,
+                store,
+                _state_key(event.scope, self.pattern_id, fingerprint),
+                fingerprint,
+                step,
+                describe,
             )
 
-        await store.update(_state_key(scope, self.pattern_id), apply)
-        for identity in removed:
-            await store.delete(_state_key(scope, self.pattern_id, identity))
+        accepted = False
+
+        def apply(current: BehaviorState | None) -> BehaviorState:
+            nonlocal accepted
+            if current is not None and event.event_id in current.seen_event_ids:
+                accepted = False
+                return current
+            accepted = True
+            return self._count(current, event, fingerprint)
+
+        key = _state_key(event.scope, self.pattern_id)
+        state = await store.update(key, apply)
+        view = _identity_view(state, fingerprint, _tracked(state).get(fingerprint))
+        return PatternObservation(
+            pattern_id=self.pattern_id,
+            scope=event.scope,
+            fingerprint=fingerprint,
+            state_key=key,
+            count=view.count,
+            accepted=accepted,
+            state=view,
+            reason=describe(view.count),
+        )
+
+    async def commit(
+        self,
+        observation: PatternObservation,
+        store: BehaviorStateStore,
+        fn: Callable[[BehaviorState], BehaviorState],
+    ) -> None:
+        """Apply ``fn`` to the history of the observed identity inside the scope's state."""
+        if not self._bounded:
+            await Pattern.commit(self, observation, store, fn)
+            return
+        fingerprint = observation.fingerprint
+
+        def apply(current: BehaviorState | None) -> BehaviorState:
+            tracked = _tracked(current)
+            entry = tracked.get(fingerprint)
+            if current is not None and entry is not None:
+                base = _identity_view(current, fingerprint, entry)
+            else:
+                # The identity was forgotten meanwhile: decide on the observed history and keep
+                # only the emission, so that a redelivery of the event replays the decision.
+                base = observation.state
+            updated = fn(base)
+            known = set(base.emissions)
+            added = tuple(item for item in updated.emissions if item not in known)
+            if current is None:
+                return BehaviorState(
+                    pattern_id=self.pattern_id,
+                    scope=observation.scope,
+                    emissions=added,
+                    version=1,
+                )
+            if entry is not None:
+                tracked[fingerprint] = entry._replace(
+                    history=updated.intervention_history, cooldowns=dict(updated.cooldowns)
+                )
+            return replace(
+                current,
+                emissions=(*current.emissions, *added)[-_EVENT_RETENTION:],
+                metadata=_dump_tracked(tracked),
+                version=current.version + 1,
+            )
+
+        await store.update(observation.state_key, apply)
+
+    @property
+    def _bounded(self) -> bool:
+        return self.expire_after is not None or self.max_identities is not None
+
+    def _count(
+        self, current: BehaviorState | None, event: BehaviorEvent, fingerprint: str
+    ) -> BehaviorState:
+        """Count ``event`` for ``fingerprint``, then forget expired and excess identities."""
+        tracked = _tracked(current)
+        timestamp = _micros(event.timestamp)
+        latest = current.last_seen if current is not None else None
+        if latest is None or event.timestamp > latest:
+            latest = event.timestamp
+        if self.expire_after is not None:
+            cutoff = _micros(latest) - _micros_of(self.expire_after)
+            tracked = {key: entry for key, entry in tracked.items() if entry.last_seen > cutoff}
+        entry = tracked.get(fingerprint)
+        if entry is None:
+            entry = _Tracked(1, timestamp, timestamp, 1)
+        else:
+            entry = entry._replace(
+                count=entry.count + 1,
+                last_seen=max(entry.last_seen, timestamp),
+                events=entry.events + 1,
+            )
+        tracked[fingerprint] = entry
+        if self.max_identities is not None and len(tracked) > self.max_identities:
+            others = (key for key in tracked if key != fingerprint)
+            excess = len(tracked) - self.max_identities
+            for key in heapq.nsmallest(
+                excess, others, key=lambda key: (tracked[key].last_seen, key)
+            ):
+                del tracked[key]
+        seen = current.seen_event_ids if current is not None else ()
+        return BehaviorState(
+            pattern_id=self.pattern_id,
+            scope=event.scope,
+            count=len(tracked),
+            last_seen=latest,
+            previous_fingerprint=current.current_fingerprint if current is not None else None,
+            current_fingerprint=fingerprint,
+            event_count=current.event_count + 1 if current is not None else 1,
+            seen_event_ids=(*seen[1 - _EVENT_RETENTION :], event.event_id),
+            emissions=current.emissions if current is not None else (),
+            metadata=_dump_tracked(tracked),
+            version=current.version + 1 if current is not None else 1,
+        )
+
+
+class _Tracked(NamedTuple):
+    """One identity tracked by a bounded `FrequencyPattern` scope; times in epoch microseconds."""
+
+    count: int
+    first_seen: int
+    last_seen: int
+    events: int
+    history: tuple[str, ...] = ()
+    cooldowns: Mapping[str, datetime] = EMPTY_MAP
+
+
+def _tracked(state: BehaviorState | None) -> dict[str, _Tracked]:
+    """The identities tracked by a bounded `FrequencyPattern` scope state."""
+    raw = state.metadata.get("identities") if state is not None else None
+    if not isinstance(raw, Mapping):
+        return {}
+    tracked: dict[str, _Tracked] = {}
+    for identity, value in raw.items():
+        try:
+            count, first, last, events, history, cooldowns = value
+            tracked[identity] = _Tracked(
+                _int(count, 0),
+                _int(first, 0),
+                _int(last, 0),
+                _int(events, 0),
+                tuple(str(policy) for policy in history),
+                {str(policy): _require_time(until) for policy, until in cooldowns.items()},
+            )
+        except (AttributeError, TypeError, ValueError):
+            continue
+    return tracked
+
+
+def _dump_tracked(tracked: Mapping[str, _Tracked]) -> dict[str, object]:
+    return {
+        "identities": {
+            identity: [
+                entry.count,
+                entry.first_seen,
+                entry.last_seen,
+                entry.events,
+                list(entry.history),
+                {policy: until.isoformat() for policy, until in entry.cooldowns.items()},
+            ]
+            for identity, entry in tracked.items()
+        }
+    }
+
+
+def _identity_view(state: BehaviorState, fingerprint: str, entry: _Tracked | None) -> BehaviorState:
+    """The history of one identity, as policies and the engine see it."""
+    if entry is None:
+        entry = _Tracked(0, 0, 0, 0)
+        first_seen = last_seen = None
+    else:
+        first_seen, last_seen = _from_micros(entry.first_seen), _from_micros(entry.last_seen)
+    return BehaviorState(
+        pattern_id=state.pattern_id,
+        scope=state.scope,
+        count=entry.count,
+        first_seen=first_seen,
+        last_seen=last_seen,
+        previous_fingerprint=state.previous_fingerprint,
+        current_fingerprint=fingerprint,
+        event_count=entry.events,
+        intervention_history=entry.history,
+        cooldowns=entry.cooldowns,
+        seen_event_ids=state.seen_event_ids,
+        emissions=state.emissions,
+        version=state.version,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -639,27 +822,13 @@ def _from_micros(value: int) -> datetime:
 
 
 def _int(value: object, default: int) -> int:
+    if type(value) is int:
+        return value
     return value if isinstance(value, int) and not isinstance(value, bool) else default
-
-
-def _entry_time(entry: tuple[str, int]) -> int:
-    return entry[1]
 
 
 def _entry_key(entry: tuple[int, int]) -> int:
     return entry[0]
-
-
-def _index(state: BehaviorState | None) -> list[tuple[str, int]]:
-    """Tracked identities of a `FrequencyPattern` scope, oldest occurrence first."""
-    raw = state.metadata.get("identities") if state is not None else None
-    if not isinstance(raw, Sequence):
-        return []
-    return [
-        (str(entry[0]), _int(entry[1], 0))
-        for entry in raw
-        if isinstance(entry, Sequence) and len(entry) == 2
-    ]
 
 
 def _window(state: BehaviorState | None) -> list[tuple[int, int]]:
@@ -672,14 +841,6 @@ def _window(state: BehaviorState | None) -> list[tuple[int, int]]:
         for entry in raw
         if isinstance(entry, Sequence) and len(entry) == 2
     ]
-
-
-def _expired(state: BehaviorState, event: BehaviorEvent, expire_after: timedelta | None) -> bool:
-    return (
-        expire_after is not None
-        and state.last_seen is not None
-        and event.timestamp - state.last_seen >= expire_after
-    )
 
 
 def _validate_duration(name: str, value: object, *, optional: bool) -> None:

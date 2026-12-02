@@ -518,9 +518,9 @@ async def test_concurrent_claim_falls_back_to_suppressed() -> None:
 
 
 async def test_lost_claim_tries_the_next_candidate() -> None:
-    # Updates 1-3 observe the event (repeated_tool_call, event_frequency, and its identity
-    # index); update 4 is the claim of the highest-priority policy.
-    store = RacingStore("once", race_on=4)
+    # Updates 1-2 observe the event (repeated_tool_call and event_frequency); update 3 is
+    # the claim of the highest-priority policy.
+    store = RacingStore("once", race_on=3)
     engine = BehaviorEngine(
         policies=[
             PolicyRule(

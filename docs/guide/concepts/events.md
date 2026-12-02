@@ -79,19 +79,65 @@ assert "page" not in first.fingerprint
 Arguments of any type can be fingerprinted: sets, tuples, dates, Pydantic models, and
 arbitrary objects are canonicalized deterministically.
 
+## Metadata values
+
+Event metadata is a deep, immutable snapshot: mappings become read-only `FrozenMap`s, lists
+and tuples become tuples, and sets become frozensets, so changing the original object after
+the event is built never changes the event. Metadata may contain only these values, at any
+depth:
+
+- mappings with string keys, lists, tuples, sets, and frozensets;
+- `None`, `str`, `bytes` (a `bytearray` is copied to `bytes`), `bool`, `int`, `float`, and
+  `Decimal`;
+- `datetime`, `date`, `time`, `timedelta`, `UUID`, and enum members.
+
+Anything else, such as a mutable custom object, could still change after
+the snapshot is taken, so it is rejected with `EventValidationError`. The message names the
+location and the type, never the value. Convert such objects to plain data first, for example
+with `dataclasses.asdict()` or Pydantic's `model_dump()`. The same rule applies to
+`Intervention.metadata` (`PolicyConfigurationError`) and `BehaviorState` (`StateStoreError`).
+
+```python
+from behaviorweave import EventValidationError
+
+
+class Cart:
+    def __init__(self) -> None:
+        self.items: list[str] = []
+
+
+try:
+    BehaviorEvent(EventType.CUSTOM, scope="s", metadata={"cart": Cart()})
+except EventValidationError as error:
+    print(str(error).split(";")[0])  # invalid metadata: ['cart'] is a Cart
+```
+
 ## Argument privacy
 
 Tool arguments often carry credentials and personal data, and a `tool_call` event reaches
-callbacks, audit sinks, state stores, and telemetry. Arguments are therefore recorded in
-`metadata["arguments"]` only after redaction. By default,
-[`SensitiveKeyRedactor`](../../api/index.md#behaviorweave.SensitiveKeyRedactor) replaces
-with `[REDACTED]`:
+callbacks, audit sinks, state stores, and telemetry.
+[`ArgumentPrivacy`](../../api/index.md#behaviorweave.ArgumentPrivacy) controls two
+independent things:
+
+| Setting | Controls | Options |
+| --- | --- | --- |
+| `capture` | Whether `metadata["arguments"]` is recorded | `True` (redacted copy, the default) or `False` (nothing) |
+| `identity` | Whether the event identity depends on the arguments | [`ArgumentIdentity.DIGEST`](../../api/index.md#behaviorweave.ArgumentIdentity) (default) or `TOOL_NAME` |
+| `fingerprint_key` | How a `DIGEST` identity is computed | `None` (SHA-256) or a secret of at least 16 bytes (HMAC-SHA256) |
+| `redactor` | What is removed from captured arguments | [`SensitiveKeyRedactor`](../../api/index.md#behaviorweave.SensitiveKeyRedactor) or any [`ArgumentRedactor`](../../api/index.md#behaviorweave.ArgumentRedactor) |
+
+Raw arguments are never stored. By default, `SensitiveKeyRedactor` replaces with
+`[REDACTED]`:
 
 - the value of every key whose normalized name is, or ends with, a sensitive name such as
-  `password`, `api_key`, `token`, `authorization`, `cookie`, `secret`, `ssn`, or
-  `card_number` (see
-  [`DEFAULT_SENSITIVE_KEYS`](../../api/index.md#behaviorweave.DEFAULT_SENSITIVE_KEYS)),
-  at any depth, including whole nested values;
+  `password`, `api_key`, `token`, `authorization`, `cookie`, `secret`, `session_id`,
+  `private_key`, `credential`, `ssn`, or `card_number` (see
+  [`DEFAULT_SENSITIVE_KEYS`](../../api/index.md#behaviorweave.DEFAULT_SENSITIVE_KEYS)), at
+  any depth, including whole nested values. Names are compared ignoring case and
+  punctuation, with one plural `s` removed, so `X-Api-Key`, `refreshTokens`, `api_keys`,
+  and `client-secrets` all match, while `author` and `tokenizer` do not. Token counts such as
+  `max_tokens` and `total_tokens` are exempt (see
+  [`DEFAULT_EXEMPT_KEYS`](../../api/index.md#behaviorweave.DEFAULT_EXEMPT_KEYS));
 - any string that contains a credential: `Bearer`/`Basic`/`Digest` headers, JSON Web Tokens,
   `sk-` keys, GitHub and Slack tokens, AWS access key IDs, and PEM private keys.
 
@@ -100,28 +146,35 @@ login = BehaviorEvent.tool_call(
     "login",
     {
         "user": "ana",
-        "password": "hunter2",
+        "passwords": ["hunter2", "hunter3"],
         "headers": {"X-Trace": "Bearer abcdefgh12345678"},
     },
     scope="s",
 )
 recorded = login.metadata["arguments"]
-print(recorded["user"], recorded["password"])  # ana [REDACTED]
+print(recorded["user"], recorded["passwords"])  # ana [REDACTED]
 print(recorded["headers"]["X-Trace"])  # [REDACTED]
 ```
 
-Configure privacy with
-[`ArgumentPrivacy`](../../api/index.md#behaviorweave.ArgumentPrivacy): add your own
-sensitive fields with `extra_keys`, replace the redactor with any
-[`ArgumentRedactor`](../../api/index.md#behaviorweave.ArgumentRedactor), turn capture off
-entirely, or set a `fingerprint_key`:
+Add your own sensitive fields with `extra_keys`, and load the fingerprint key from a secret
+manager or the environment, never from source code:
 
 ```python
-from behaviorweave import ArgumentPrivacy, SensitiveKeyRedactor
+import os
+import secrets
 
+from behaviorweave import (
+    ArgumentIdentity,
+    ArgumentPrivacy,
+    SensitiveKeyRedactor,
+)
+
+# In production, provision the key once and share it with every process; the random
+# fallback only suits a single local process.
+key = os.environ.get("FINGERPRINT_KEY")
 privacy = ArgumentPrivacy(
     redactor=SensitiveKeyRedactor(extra_keys={"email", "phone"}),
-    fingerprint_key=b"load-this-from-your-secret-manager",
+    fingerprint_key=bytes.fromhex(key) if key else secrets.token_bytes(32),
 )
 signup = BehaviorEvent.tool_call(
     "signup", {"email": "ana@example.com"}, scope="s", privacy=privacy
@@ -135,14 +188,39 @@ hidden = BehaviorEvent.tool_call(
     privacy=ArgumentPrivacy(capture=False),
 )
 print("arguments" in hidden.metadata)  # False
+
+anonymous = BehaviorEvent.tool_call(
+    "signup",
+    {"email": "ana@example.com"},
+    scope="s",
+    privacy=ArgumentPrivacy(capture=False, identity=ArgumentIdentity.TOOL_NAME),
+)
+print(anonymous.fingerprint, anonymous.identity())  # None signup
 ```
 
-Fingerprints always hash the original arguments, so calls that differ only in a redacted
-value keep distinct identities and repetition detection is unaffected by redaction. A plain
-SHA-256 fingerprint can be matched against guessed arguments, which matters for low-entropy
-secrets such as PINs; with a `fingerprint_key` it cannot. Use the same key in every process
-that shares a state store. Redaction failures raise `EventValidationError` without any
-argument value in the message.
+Choose the combination by what you need to correlate:
+
+- **Capture with redaction** (the default) keeps a redacted copy for audit and debugging.
+- **`capture=False`** keeps no arguments, but the `DIGEST` identity still lets patterns
+  recognize a repeated call with the same arguments. The digest covers the original
+  arguments, so calls that differ only in a redacted value keep distinct identities.
+- **A `fingerprint_key`** makes that identity a keyed HMAC. A plain SHA-256 digest can be
+  confirmed by anyone who guesses the arguments, which is easy for low-entropy values such
+  as PINs, short passwords, or account numbers; an HMAC cannot be checked without the key.
+  Use the same key in every process that shares a state store; changing it starts all
+  argument-based identities afresh.
+- **`identity=ArgumentIdentity.TOOL_NAME`** keeps nothing derived from the arguments: every
+  call to a tool has the same identity, so repetition is counted per tool rather than per
+  argument set.
+
+For other identity rules, subclass `ArgumentPrivacy` and override
+[`fingerprint()`](../../api/index.md#behaviorweave.ArgumentPrivacy.fingerprint), or set
+`fingerprint=` on events you build yourself. Redaction and fingerprinting failures raise
+`EventValidationError` without any argument value in the message.
+
+Argument privacy covers what BehaviorWeave records. It cannot remove values from your own
+code paths: the tool itself, your logs, custom metadata, `provenance_refs`, and `on_decision`
+callbacks see whatever you pass them, so never copy raw arguments into them.
 
 Pass the same object to the integrations that build events for you:
 `BehaviorWeaveMiddleware(engine, argument_privacy=privacy)`,

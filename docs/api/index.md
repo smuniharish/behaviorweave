@@ -28,11 +28,15 @@ without notice.
 
 ::: behaviorweave.ArgumentPrivacy
 
+::: behaviorweave.ArgumentIdentity
+
 ::: behaviorweave.ArgumentRedactor
 
 ::: behaviorweave.SensitiveKeyRedactor
 
 ::: behaviorweave.DEFAULT_SENSITIVE_KEYS
+
+::: behaviorweave.DEFAULT_EXEMPT_KEYS
 
 ::: behaviorweave.DEFAULT_SECRET_PATTERNS
 

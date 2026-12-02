@@ -8,15 +8,18 @@ import re
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Any
 
 from ._util import canonical, dumps
 from .errors import EventValidationError
 
 __all__ = [
+    "DEFAULT_EXEMPT_KEYS",
     "DEFAULT_SECRET_PATTERNS",
     "DEFAULT_SENSITIVE_KEYS",
     "REDACTED",
+    "ArgumentIdentity",
     "ArgumentPrivacy",
     "ArgumentRedactor",
     "SensitiveKeyRedactor",
@@ -34,15 +37,18 @@ DEFAULT_SENSITIVE_KEYS: frozenset[str] = frozenset(
         "authorization",
         "cardnumber",
         "clientsecret",
+        "connectionstring",
         "cookie",
         "credential",
-        "credentials",
         "creditcard",
         "cvc",
         "cvv",
         "dateofbirth",
+        "dsn",
         "iban",
+        "jwt",
         "nationalid",
+        "otp",
         "passphrase",
         "passportnumber",
         "passwd",
@@ -59,9 +65,33 @@ DEFAULT_SENSITIVE_KEYS: frozenset[str] = frozenset(
 )
 """Normalized key names whose values are always redacted.
 
-A key matches when, lowercased and stripped of everything except letters and digits, it equals
-one of these names or ends with one. ``api_key``, ``X-Api-Key``, and ``githubToken`` match;
-``max_tokens`` and ``author`` do not.
+Keys are compared after normalization: lowercased, stripped of everything except letters and
+digits, and with one trailing plural ``s`` removed (but not ``ss``). A key matches when its
+normalized form ends with one of these names, so ``api_key``, ``X-Api-Key``, ``githubToken``,
+``refresh_tokens``, ``APIKeys``, and ``client-secrets`` match, while ``author`` and
+``tokenizer`` do not. Keys in [`DEFAULT_EXEMPT_KEYS`][behaviorweave.DEFAULT_EXEMPT_KEYS] never
+match.
+"""
+
+DEFAULT_EXEMPT_KEYS: frozenset[str] = frozenset(
+    {
+        "cachedtokens",
+        "completiontokens",
+        "inputtokens",
+        "maxcompletiontokens",
+        "maxnewtokens",
+        "maxoutputtokens",
+        "maxtokens",
+        "numtokens",
+        "outputtokens",
+        "prompttokens",
+        "reasoningtokens",
+        "totaltokens",
+    }
+)
+"""Normalized key names that are never redacted by name: model token counts and limits.
+
+Their values are still redacted when they look like credentials.
 """
 
 DEFAULT_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -82,6 +112,22 @@ GitHub and Slack tokens, AWS access key IDs, and PEM private keys.
 
 def _normalize(key: str) -> str:
     return "".join(char for char in key.lower() if char.isalnum())
+
+
+def _singular(name: str) -> str:
+    return name[:-1] if len(name) > 1 and name.endswith("s") and not name.endswith("ss") else name
+
+
+class ArgumentIdentity(StrEnum):
+    """How the identity of a tool call is derived."""
+
+    DIGEST = "digest"
+    """The identity is the tool name plus a digest of the canonical arguments, so repeated
+    calls with the same arguments are recognized. The digest is HMAC-SHA256 when a
+    ``fingerprint_key`` is set and plain SHA-256 otherwise."""
+    TOOL_NAME = "tool_name"
+    """Arguments never influence the identity: events carry no fingerprint and are identified
+    by their tool name, so every call to one tool counts as the same call."""
 
 
 class ArgumentRedactor(ABC):
@@ -108,13 +154,17 @@ class SensitiveKeyRedactor(ArgumentRedactor):
     A value is replaced with ``replacement`` when its key is sensitive (see
     [`DEFAULT_SENSITIVE_KEYS`][behaviorweave.DEFAULT_SENSITIVE_KEYS]) or, for strings, when
     it matches one of ``secret_patterns``. Values under a sensitive key are replaced whole,
-    including nested mappings and lists.
+    including ``None``, empty values, nested mappings, and lists. The input is never modified.
 
     Args:
         sensitive_keys: Key names to redact, matched after normalization. Defaults to
             [`DEFAULT_SENSITIVE_KEYS`][behaviorweave.DEFAULT_SENSITIVE_KEYS].
         extra_keys: Additional key names, such as ``"email"`` or ``"phone"``, added to
             ``sensitive_keys``.
+        exempt_keys: Key names that are never redacted by name, matched exactly after
+            normalization. Defaults to
+            [`DEFAULT_EXEMPT_KEYS`][behaviorweave.DEFAULT_EXEMPT_KEYS]; pass ``()`` to exempt
+            nothing.
         secret_patterns: Regular expressions that mark a string value as a credential.
             Defaults to [`DEFAULT_SECRET_PATTERNS`][behaviorweave.DEFAULT_SECRET_PATTERNS];
             pass ``()`` to match on keys only.
@@ -124,31 +174,41 @@ class SensitiveKeyRedactor(ArgumentRedactor):
         ValueError: If a key name normalizes to an empty string.
     """
 
-    __slots__ = ("_keys", "_patterns", "_replacement")
+    __slots__ = ("_exempt", "_keys", "_patterns", "_replacement")
 
     def __init__(
         self,
         sensitive_keys: Iterable[str] = DEFAULT_SENSITIVE_KEYS,
         *,
         extra_keys: Iterable[str] = (),
+        exempt_keys: Iterable[str] = DEFAULT_EXEMPT_KEYS,
         secret_patterns: Iterable[re.Pattern[str] | str] = DEFAULT_SECRET_PATTERNS,
         replacement: str = REDACTED,
     ) -> None:
-        keys = frozenset(_normalize(key) for key in (*sensitive_keys, *extra_keys))
-        if "" in keys:
-            raise ValueError("sensitive key names must contain a letter or digit")
+        keys = frozenset(_singular(_normalize(key)) for key in (*sensitive_keys, *extra_keys))
+        exempt = frozenset(_singular(_normalize(key)) for key in exempt_keys)
+        if "" in keys or "" in exempt:
+            raise ValueError("key names must contain a letter or digit")
         self._keys = keys
+        self._exempt = exempt
         self._patterns = tuple(re.compile(pattern) for pattern in secret_patterns)
         self._replacement = replacement
 
     @property
     def sensitive_keys(self) -> frozenset[str]:
-        """The normalized sensitive key names."""
+        """The normalized, singular sensitive key names."""
         return self._keys
+
+    @property
+    def exempt_keys(self) -> frozenset[str]:
+        """The normalized, singular exempt key names."""
+        return self._exempt
 
     def is_sensitive_key(self, key: str) -> bool:
         """Return whether values stored under ``key`` are redacted."""
-        normalized = _normalize(key)
+        normalized = _singular(_normalize(key))
+        if normalized in self._exempt:
+            return False
         return any(normalized.endswith(name) for name in self._keys)
 
     def redact(self, arguments: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -158,19 +218,20 @@ class SensitiveKeyRedactor(ArgumentRedactor):
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, SensitiveKeyRedactor):
             return NotImplemented
-        return (self._keys, self._patterns, self._replacement) == (
+        return (self._keys, self._exempt, self._patterns, self._replacement) == (
             other._keys,
+            other._exempt,
             other._patterns,
             other._replacement,
         )
 
     def __hash__(self) -> int:
-        return hash((self._keys, self._patterns, self._replacement))
+        return hash((self._keys, self._exempt, self._patterns, self._replacement))
 
     def __repr__(self) -> str:
         return (
-            f"SensitiveKeyRedactor({len(self._keys)} keys, {len(self._patterns)} patterns, "
-            f"replacement={self._replacement!r})"
+            f"SensitiveKeyRedactor({len(self._keys)} keys, {len(self._exempt)} exempt, "
+            f"{len(self._patterns)} patterns, replacement={self._replacement!r})"
         )
 
     def _value(self, key: str | None, value: Any) -> Any:
@@ -185,43 +246,70 @@ class SensitiveKeyRedactor(ArgumentRedactor):
         return value
 
 
+_MIN_KEY_BYTES = 16
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ArgumentPrivacy:
-    """How tool arguments are recorded on `tool_call` events and fingerprinted.
+    """How tool arguments are recorded on `tool_call` events and turned into identities.
 
-    By default arguments are recorded in ``metadata["arguments"]`` after redaction with
-    [`SensitiveKeyRedactor`][behaviorweave.SensitiveKeyRedactor]. Fingerprints always
-    hash the original arguments, so calls that differ only in a redacted value still have
-    different identities, and the fingerprint never contains a value.
+    Recording and identity are independent:
+
+    - ``capture`` controls whether ``metadata["arguments"]`` holds the arguments after
+      redaction by ``redactor``. Raw arguments are never stored.
+    - ``identity`` controls whether the event's identity is derived from the arguments. With
+      [`ArgumentIdentity.DIGEST`][behaviorweave.ArgumentIdentity.DIGEST], the default, the
+      fingerprint is a digest of the original arguments, so calls that differ only in a
+      redacted value still have different identities, and the fingerprint never contains a
+      value. With [`ArgumentIdentity.TOOL_NAME`][behaviorweave.ArgumentIdentity.TOOL_NAME]
+      nothing argument-derived is kept, and repeated calls are compared by tool name only.
+
+    ``ArgumentPrivacy(capture=False, identity=ArgumentIdentity.TOOL_NAME)`` retains nothing
+    derived from the arguments at all.
 
     Attributes:
-        capture: Whether arguments are recorded at all. When ``False``, events carry only the
-            fingerprint.
+        capture: Whether redacted arguments are recorded.
         redactor: Removes sensitive values from the recorded arguments.
-        fingerprint_key: Secret key for HMAC-SHA256 fingerprints. Without it, fingerprints are
-            plain SHA-256 digests, which an observer could match against guessed arguments; set
-            it when arguments may hold low-entropy secrets such as PINs or short passwords.
-            Use the same key in every process that shares a state store.
+        identity: How tool-call identities are derived.
+        fingerprint_key: Secret key of at least 16 bytes for HMAC-SHA256 fingerprints. Without
+            it, fingerprints are plain SHA-256 digests, which anyone holding a fingerprint can
+            test against guessed arguments; set it whenever arguments may hold low-entropy
+            values such as PINs, short passwords, or personal identifiers. Load it from a
+            secret manager, never from source code, and use the same key in every process
+            that shares a state store.
+
+    Raises:
+        TypeError: If ``redactor`` is not an ``ArgumentRedactor`` or ``fingerprint_key`` is not
+            bytes.
+        ValueError: If ``identity`` is unknown, ``fingerprint_key`` is shorter than 16 bytes,
+            or a key is set while ``identity`` is ``TOOL_NAME``.
     """
 
     capture: bool = True
     redactor: ArgumentRedactor = field(default_factory=SensitiveKeyRedactor)
+    identity: ArgumentIdentity = ArgumentIdentity.DIGEST
     fingerprint_key: bytes | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.redactor, ArgumentRedactor):
             raise TypeError("redactor must be an ArgumentRedactor")
-        if self.fingerprint_key is not None and (
-            not isinstance(self.fingerprint_key, bytes) or not self.fingerprint_key
-        ):
-            raise TypeError("fingerprint_key must be non-empty bytes")
+        object.__setattr__(self, "identity", ArgumentIdentity(self.identity))
+        key = self.fingerprint_key
+        if key is None:
+            return
+        if not isinstance(key, bytes):
+            raise TypeError("fingerprint_key must be bytes")
+        if len(key) < _MIN_KEY_BYTES:
+            raise ValueError(f"fingerprint_key must be at least {_MIN_KEY_BYTES} bytes")
+        if self.identity is ArgumentIdentity.TOOL_NAME:
+            raise ValueError("fingerprint_key requires identity=ArgumentIdentity.DIGEST")
 
     def record(self, arguments: Mapping[str, object]) -> dict[str, Any] | None:
         """Return the arguments to record on an event, or ``None`` when capture is disabled.
 
         Raises:
-            EventValidationError: If the redactor fails or does not return a mapping. The
-                error never includes argument values.
+            EventValidationError: If the arguments cannot be serialized, or the redactor fails
+                or does not return a mapping. The error never includes argument values.
         """
         if not self.capture:
             return None
@@ -235,12 +323,25 @@ class ArgumentPrivacy:
             raise EventValidationError("argument redactor must return a mapping")
         return dict(redacted)
 
-    def fingerprint(self, tool_name: str, arguments: Mapping[str, object]) -> str:
-        """Return the deterministic identity of a call to ``tool_name`` with ``arguments``.
+    def fingerprint(self, tool_name: str, arguments: Mapping[str, object]) -> str | None:
+        """Return the identity of a call to ``tool_name`` with ``arguments``.
 
-        Equivalent arguments produce the same fingerprint regardless of key order.
+        Equivalent arguments produce the same fingerprint regardless of key order, because
+        the digest covers their canonical, key-sorted JSON form. Returns ``None`` when
+        ``identity`` is ``TOOL_NAME``, so that the event is identified by its tool name.
+
+        Raises:
+            EventValidationError: If the arguments cannot be serialized. The error never
+                includes argument values.
         """
-        payload = dumps(canonical(arguments)).encode()
+        if self.identity is ArgumentIdentity.TOOL_NAME:
+            return None
+        try:
+            payload = dumps(canonical(arguments)).encode()
+        except Exception as exc:
+            raise EventValidationError(
+                f"argument fingerprinting failed with {type(exc).__name__}"
+            ) from None
         if self.fingerprint_key is None:
             digest = hashlib.sha256(payload).hexdigest()
         else:

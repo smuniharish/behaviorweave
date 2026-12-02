@@ -79,7 +79,8 @@ def test_fingerprint_distinguishes_different_arguments(first: dict, second: dict
 
 @given(st.dictionaries(st.text(max_size=4), any_values, max_size=4))
 def test_fingerprinting_and_serialization_are_total(arguments: dict) -> None:
-    event = BehaviorEvent.tool_call("tool", arguments, scope="s", metadata={"extra": arguments})
+    extra = canonical(arguments)
+    event = BehaviorEvent.tool_call("tool", arguments, scope="s", metadata={"extra": extra})
     assert event.fingerprint is not None
     assert json.loads(event.to_json())["tool_name"] == "tool"
 

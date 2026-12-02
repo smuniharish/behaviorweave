@@ -55,6 +55,13 @@ Atomic updates prevent lost counts, double-counted redeliveries, and duplicate o
 emissions. The retained event-ID window bounds replay history; older redeliveries may count
 again.
 
+The store contract makes each key atomic, not groups of keys, so every built-in pattern keeps
+everything one decision depends on in a single key: the engine observes an event with one
+`update` and records the policies it fired with another. Between the two, another process may
+advance the same state; the second update re-reads it and records only what is still valid,
+so a concurrent update is never overwritten. Custom patterns that keep state across several
+keys must provide the same guarantee themselves.
+
 Every per-scope state is bounded: frequency patterns keep at most `max_identities`
 identities ([Frequency retention](patterns.md#frequency-retention)), sliding windows keep at
 most `max_entries` events, and inactivity keeps two timestamps. The number of scopes is not

@@ -152,6 +152,11 @@ def audited_once(output: str) -> None:
     assert_count(output, "recorded in run", 1)
 
 
+def assert_private_tickets(output: str) -> None:
+    assert_count(output, "    fingerprint: open_ticket#", 2)
+    assert "ana.silva@example.com" not in output
+
+
 EXAMPLE_RUNS: dict[str, tuple[Responder, list[str], Callable[[str], None] | None]] = {
     "01_langchain_agent.py": (
         calls(*[("get_alarm", MACHINE)] * 3),
@@ -330,14 +335,14 @@ EXAMPLE_RUNS: dict[str, tuple[Responder, list[str], Callable[[str], None] | None
     "22_tool_argument_privacy.py": (
         calls(*[("open_ticket", TICKET)] * 2),
         [
-            "Ticket T-1042 opened by support for ana.silva@example.com: VPN drops every hour",
-            "[BehaviorWeave:nudge] You already have this result.",
+            "Tool calls executed: 2",
+            "    decision: nudge",
             '  open_ticket {"api_token": "[REDACTED]", "customer_email": "[REDACTED]", '
             '"headers": {"Authorization": "[REDACTED]", "X-Team": "support"}, '
             '"summary": "VPN drops every hour"}',
             "Secrets in audit records: none",
         ],
-        lambda output: assert_count(output, "    fingerprint: open_ticket#", 2),
+        assert_private_tickets,
     ),
     "23_temporal_patterns.py": (
         calls(),

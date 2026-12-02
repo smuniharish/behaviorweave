@@ -47,11 +47,12 @@ class BehaviorState:
         emissions: Interventions recently emitted from this history, oldest first, as
             ``(event ID, policy ID, count, reason)`` tuples, so that a redelivered event
             receives its original decision.
-        metadata: Read-only, JSON-compatible state metadata for custom patterns.
+        metadata: Deeply frozen, JSON-compatible state metadata for custom patterns.
         version: Monotonically increasing version, advanced on every write.
 
     Raises:
-        StateStoreError: If ``count``, ``event_count``, or ``version`` is negative.
+        StateStoreError: If ``count``, ``event_count``, or ``version`` is negative, or
+            ``cooldowns`` or ``metadata`` holds an unsupported value.
     """
 
     pattern_id: str
@@ -72,8 +73,11 @@ class BehaviorState:
     def __post_init__(self) -> None:
         if min(self.count, self.event_count, self.version) < 0:
             raise StateStoreError("count, event_count, and version must be non-negative")
-        object.__setattr__(self, "cooldowns", freeze(self.cooldowns))
-        object.__setattr__(self, "metadata", freeze(self.metadata))
+        try:
+            object.__setattr__(self, "cooldowns", freeze(self.cooldowns))
+            object.__setattr__(self, "metadata", freeze(self.metadata))
+        except TypeError as exc:
+            raise StateStoreError(f"invalid state: {exc}") from None
         if not isinstance(self.intervention_history, tuple):
             object.__setattr__(self, "intervention_history", tuple(self.intervention_history))
         if not isinstance(self.seen_event_ids, tuple):

@@ -1,5 +1,25 @@
 # Changelog
 
+## [1.3.0]
+
+- Sensitive keys match in singular and plural form and in any casing (`api_keys`,
+  `refreshTokens`, `client-secrets`), and the defaults cover private keys, client secrets,
+  session IDs, credentials, connection strings, DSNs, JWTs, and one-time passwords. Model
+  token counts such as `max_tokens` stay readable through `DEFAULT_EXEMPT_KEYS`, configurable
+  with `SensitiveKeyRedactor(exempt_keys=...)`.
+- `ArgumentPrivacy(identity=ArgumentIdentity.TOOL_NAME)` keeps nothing derived from tool
+  arguments, alongside `capture=False` for recorded arguments. Fingerprint keys must be at
+  least 16 bytes, and fingerprinting errors never include argument values.
+- Event, intervention, and state metadata accept only plain data, so every snapshot is
+  deeply immutable; other objects raise a typed validation error naming their location.
+- `FrequencyPattern` keeps all identities of a bounded scope in one state, so counting,
+  eviction, and expiry stay consistent across processes sharing any store. `Pattern.commit`
+  lets a pattern record fired policies in its own state layout, and `PatternContract`
+  verifies it.
+- Faster immutable snapshots, and frequency figures in `scripts/benchmark.py`.
+- The tool-argument privacy example reads its fingerprint key from the environment and
+  prints no tool arguments.
+
 ## [1.2.0]
 
 - Tool-call arguments are redacted before they reach events, callbacks, audit sinks, state

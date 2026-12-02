@@ -28,17 +28,21 @@ follow a key whose state moves to another scope.
 
 Implement `pattern_id`, `matches(event)`, and `async observe(event, store)`.
 Use `dataclasses.replace` so engine cooldown/emission fields survive. Use an unambiguous,
-scope-qualified key; never depend on private built-in key layouts.
+scope-qualified key; never depend on private built-in key layouts. Stores are atomic per key
+only, so keep everything one decision depends on in one state. The engine records fired
+policies through `async commit(observation, store, fn)`; override it only when the
+observation's history lives inside a larger state (as `FrequencyPattern` does).
 
 Subclass `PatternContract`; implement `make_pattern()` and `make_event(scope, index)`.
 Make events that match the custom pattern. The inherited tests check determinism, duplicate
-delivery, scope isolation, and observation consistency.
+delivery, scope isolation, observation consistency, and policy history recorded by `commit`.
 
 ## Audit
 
 Subclass `AuditSink`. The record includes the original event, winning pattern observation,
 state snapshot, and returned decision, all deeply immutable. Tool arguments in event metadata
-are already redacted by the event's `ArgumentPrivacy`; other metadata is recorded as given.
+are already redacted by the event's `ArgumentPrivacy`; other metadata is recorded as given,
+so it must not carry raw arguments or secrets.
 Flush/close resources you own, not injected shared clients.
 
 ## Argument redactor
@@ -47,3 +51,7 @@ Subclass `ArgumentRedactor` and implement `redact(arguments)`. The input is cano
 (string-keyed mappings, lists, JSON scalars); return a new mapping without sensitive values.
 Pass it as `ArgumentPrivacy(redactor=...)`. Exceptions are reported as
 `EventValidationError` naming only the exception type.
+
+For a custom identity rule, subclass `ArgumentPrivacy` and override
+`fingerprint(tool_name, arguments)`; return a string, or `None` to identify calls by tool
+name. Never return or log raw argument values.

@@ -81,15 +81,18 @@ class BehaviorEvent:
         agent_name: Agent that initiated a handoff or delegation.
         target_agent: Agent receiving a handoff or delegation.
         outcome: Result classification for outcome and retry events.
-        metadata: JSON-compatible application context. Never place secrets or private model
-            reasoning here.
+        metadata: Application context, deeply frozen on construction: mappings with string
+            keys, lists, tuples, sets, ``None``, and immutable scalars (strings, bytes,
+            numbers, ``Decimal``, dates, times, durations, ``UUID``, enumeration members).
+            Never place secrets, raw tool arguments, or private model reasoning here.
         provenance_ref: Opaque reference to external provenance or explainability records.
         fingerprint: Optional application-defined identity used for pattern comparison. When
             set, it takes precedence over every derived identity.
 
     Raises:
         EventValidationError: If ``scope`` or ``event_id`` is empty, ``timestamp`` is naive,
-            or ``event_type``/``outcome`` is not a known value.
+            ``event_type``/``outcome`` is not a known value, or ``metadata`` holds an
+            unsupported value.
     """
 
     event_type: EventType
@@ -118,7 +121,10 @@ class BehaviorEvent:
             raise EventValidationError("event_id must be a non-empty string")
         if not isinstance(self.timestamp, datetime) or self.timestamp.utcoffset() is None:
             raise EventValidationError("timestamp must be a timezone-aware datetime")
-        object.__setattr__(self, "metadata", freeze(self.metadata))
+        try:
+            object.__setattr__(self, "metadata", freeze(self.metadata))
+        except TypeError as exc:
+            raise EventValidationError(f"invalid metadata: {exc}") from None
 
     @classmethod
     def tool_call(
@@ -135,12 +141,15 @@ class BehaviorEvent:
         provenance_ref: str | None = None,
         privacy: ArgumentPrivacy | None = None,
     ) -> BehaviorEvent:
-        """Create a `tool_call` event with a deterministic argument fingerprint.
+        """Create a `tool_call` event whose identity is derived as ``privacy`` specifies.
 
-        The fingerprint combines the tool name with a digest of the canonical arguments, so
-        equivalent mappings match regardless of key order, arbitrary argument values never
-        fail to fingerprint, and argument values are never used as identities. The arguments
-        are recorded as ``metadata["arguments"]`` only after ``privacy`` has redacted them.
+        By default the fingerprint combines the tool name with a digest of the canonical
+        arguments, so equivalent mappings match regardless of key order and argument values
+        are never used as identities; with
+        [`ArgumentIdentity.TOOL_NAME`][behaviorweave.ArgumentIdentity.TOOL_NAME] the event has
+        no fingerprint and is identified by its tool name. The arguments are recorded as
+        ``metadata["arguments"]`` only after ``privacy`` has redacted them, and never when
+        capture is disabled.
 
         Args:
             tool_name: Name of the invoked tool.
@@ -153,7 +162,7 @@ class BehaviorEvent:
             metadata: Additional context. A caller-supplied ``"arguments"`` entry is replaced
                 by the redacted arguments, or dropped when capture is disabled.
             provenance_ref: Optional opaque provenance reference.
-            privacy: How arguments are recorded and fingerprinted. Defaults to
+            privacy: How arguments are recorded and identified. Defaults to
                 [`ArgumentPrivacy()`][behaviorweave.ArgumentPrivacy], which redacts
                 credentials and personal identifiers.
 
@@ -161,8 +170,9 @@ class BehaviorEvent:
             The normalized tool-call event.
 
         Raises:
-            EventValidationError: If ``tool_name`` is empty, redaction fails, or another field
-                is invalid.
+            EventValidationError: If ``tool_name`` is empty, the arguments cannot be redacted or
+                fingerprinted, or another field is invalid. Errors never include argument
+                values.
         """
         if not isinstance(tool_name, str) or not tool_name.strip():
             raise EventValidationError("tool_name must be a non-empty string")
