@@ -8,6 +8,7 @@ from enum import StrEnum
 from typing import Any
 
 from ._util import canonical, freeze
+from .errors import PolicyConfigurationError
 from .events import BehaviorEvent
 from .state import BehaviorState
 
@@ -71,7 +72,11 @@ class Intervention:
         policy: Policy that produced the decision.
         scope: Scope in which the behavior was observed.
         severity: Application-defined severity label copied from the policy.
-        metadata: Additional read-only application context.
+        metadata: Additional application context, deeply frozen with the same supported
+            values as [`BehaviorEvent.metadata`][behaviorweave.BehaviorEvent].
+
+    Raises:
+        PolicyConfigurationError: If ``metadata`` holds an unsupported value.
     """
 
     kind: InterventionType
@@ -84,7 +89,10 @@ class Intervention:
     metadata: Mapping[str, object] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "metadata", freeze(self.metadata))
+        try:
+            object.__setattr__(self, "metadata", freeze(self.metadata))
+        except TypeError as exc:
+            raise PolicyConfigurationError(f"invalid intervention metadata: {exc}") from None
 
 
 @dataclass(frozen=True, slots=True)

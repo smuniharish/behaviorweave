@@ -4,6 +4,7 @@ Every timestamp is explicit, so these tests never depend on the wall clock.
 """
 
 import asyncio
+from dataclasses import replace
 from datetime import UTC, timedelta, timezone
 from typing import Any
 
@@ -23,9 +24,10 @@ from behaviorweave import (
     PolicyConfigurationError,
     PolicyRule,
     SlidingWindowPattern,
+    StateStoreError,
     built_in_patterns,
 )
-from behaviorweave.patterns import _state_key
+from behaviorweave.patterns import _state_key, _tracked
 from support import at
 
 
@@ -60,8 +62,13 @@ async def _counts(
 # FrequencyPattern retention
 
 
-def _identity_key(pattern: FrequencyPattern, event: BehaviorEvent) -> str:
-    return _state_key(event.scope, pattern.pattern_id, f"tool_call/{event.identity()}")
+async def _tracked_counts(store: InMemoryBehaviorStateStore, scope: str = "s") -> dict[str, int]:
+    """Count per tracked identity name, read from the scope's single frequency state."""
+    state = await store.get(_state_key(scope, "freq"))
+    return {
+        identity.split("/", 1)[1].split("#", 1)[0]: entry.count
+        for identity, entry in _tracked(state).items()
+    }
 
 
 async def test_frequency_evicts_the_least_recently_seen_identity() -> None:
@@ -70,12 +77,19 @@ async def test_frequency_evicts_the_least_recently_seen_identity() -> None:
     assert await _counts(pattern, store, _tool("a", 0), _tool("a", 1), _tool("b", 2)) == [1, 2, 1]
     assert await _counts(pattern, store, _tool("a", 3)) == [3], "a is now the most recent"
     assert await _counts(pattern, store, _tool("c", 4)) == [1]
-    assert await store.get(_identity_key(pattern, _tool("b", 0))) is None, "b was evicted"
+    assert await _tracked_counts(store) == {"a": 3, "c": 1}, "b was evicted"
     assert await _counts(pattern, store, _tool("a", 5), _tool("b", 6)) == [4, 1]
-    index = await store.get(_state_key("s", "freq"))
-    assert index is not None
-    assert index.count == 2
-    assert _states(store) == 3, "two identities plus the index"
+    state = await store.get(_state_key("s", "freq"))
+    assert state is not None
+    assert state.count == 2
+    assert _states(store) == 1, "every identity of the scope lives in one state"
+
+
+async def test_frequency_eviction_ties_go_to_the_smallest_identity() -> None:
+    pattern = FrequencyPattern("freq", frozenset({EventType.TOOL_CALL}), max_identities=2)
+    store = InMemoryBehaviorStateStore()
+    await _counts(pattern, store, _tool("b", 0), _tool("a", 0), _tool("c", 0))
+    assert await _tracked_counts(store) == {"b": 1, "c": 1}
 
 
 async def test_frequency_expiry_restarts_counts_and_drops_idle_identities() -> None:
@@ -90,9 +104,9 @@ async def test_frequency_expiry_restarts_counts_and_drops_idle_identities() -> N
     assert await _counts(pattern, store, _tool("a", 119)) == [1], "exactly expire_after idle"
     assert await _counts(pattern, store, _tool("a", 120)) == [2]
     assert await _counts(pattern, store, _tool("b", 179)) == [1]
-    assert await store.get(_identity_key(pattern, _tool("a", 0))) is not None, "59s idle: kept"
+    assert "a" in await _tracked_counts(store), "59s idle: kept"
     assert await _counts(pattern, store, _tool("b", 180)) == [2]
-    assert await store.get(_identity_key(pattern, _tool("a", 0))) is None, "60s idle: dropped"
+    assert await _tracked_counts(store) == {"b": 2}, "60s idle: dropped"
     assert await _counts(pattern, store, _tool("a", 181)) == [1]
 
 
@@ -102,48 +116,78 @@ async def test_frequency_late_event_does_not_rewind_recency() -> None:
     )
     store = InMemoryBehaviorStateStore()
     await _counts(pattern, store, _tool("a", 100), _tool("b", 110))
-    assert await _counts(pattern, store, _tool("a", 10)) == [2], "late, but within expire_after"
-    state = await store.get(_identity_key(pattern, _tool("a", 0)))
+    observation = await pattern.observe(_tool("a", 10), store)
+    assert observation.count == 2, "late, but within expire_after"
+    assert observation.state.first_seen == at(100)
+    assert observation.state.last_seen == at(100)
+    state = await store.get(_state_key("s", "freq"))
     assert state is not None
-    assert state.last_seen == at(100)
-    index = await store.get(_state_key("s", "freq"))
-    assert index is not None
-    assert index.last_seen == at(110)
+    assert state.last_seen == at(110)
 
 
-async def test_frequency_without_limits_writes_no_index() -> None:
+async def test_frequency_without_limits_keeps_one_state_per_identity() -> None:
     pattern = FrequencyPattern("freq", frozenset({EventType.TOOL_CALL}), max_identities=None)
     store = InMemoryBehaviorStateStore()
-    await _counts(pattern, store, *(_tool(f"t{i}", i) for i in range(20)))
-    assert _states(store) == 20
+    counts = await _counts(pattern, store, *(_tool(f"t{i % 10}", i) for i in range(20)))
+    assert counts[-1] == 2
+    assert _states(store) == 10
     assert await store.get(_state_key("s", "freq")) is None
+    engine = BehaviorEngine(
+        policies=[PolicyRule("once", "freq", 3, InterventionType.NUDGE, once_only=True)],
+        patterns=[pattern],
+        state_store=store,
+    )
+    fired = [(await engine.process(_tool("t0", 30 + i))).actionable for i in range(3)]
+    assert fired == [True, False, False]
+    state = await store.get(_state_key("s", "freq", f"tool_call/{_tool('t0', 0).identity()}"))
+    assert state is not None
+    assert (state.count, state.intervention_history) == (5, ("once",))
 
 
 async def test_frequency_duplicate_delivery_is_counted_once() -> None:
-    pattern = FrequencyPattern("freq", frozenset({EventType.TOOL_CALL}), max_identities=2)
+    pattern = FrequencyPattern("freq", frozenset({EventType.TOOL_CALL}), max_identities=1)
     store = InMemoryBehaviorStateStore()
     first = await pattern.observe(_tool("a", 0, event_id="e1"), store)
     again = await pattern.observe(_tool("a", 0, event_id="e1"), store)
     assert (first.accepted, again.accepted, again.count) == (True, False, 1)
-    index = await store.get(_state_key("s", "freq"))
-    assert index is not None
-    assert index.version == 1, "a redelivery does not touch the index"
+    state = await store.get(_state_key("s", "freq"))
+    assert state is not None
+    assert state.version == 1, "a redelivery does not change the state"
+    await pattern.observe(_tool("b", 1), store)
+    evicted = await pattern.observe(_tool("a", 0, event_id="e1"), store)
+    assert (evicted.accepted, evicted.count) == (False, 0), "a was evicted since"
 
 
-async def test_frequency_index_tolerates_malformed_metadata() -> None:
-    pattern = FrequencyPattern("freq", frozenset({EventType.TOOL_CALL}), max_identities=2)
+async def test_frequency_tolerates_malformed_metadata() -> None:
+    pattern = FrequencyPattern("freq", frozenset({EventType.TOOL_CALL}), max_identities=3)
     store = InMemoryBehaviorStateStore()
     key = _state_key("s", "freq")
-    await store.put(key, BehaviorState("freq", "s", metadata={"identities": 5}))
+    await store.put(key, BehaviorState("freq", "s", metadata={"identities": [["x", 1]]}))
     assert await _counts(pattern, store, _tool("a", 0)) == [1]
-    await store.put(key, BehaviorState("freq", "s", metadata={"identities": [["x"], ["b", "7"]]}))
+    valid = [2, 0, 0, 2, ["n"], {"n": at(9).isoformat()}]
+    await store.put(
+        key,
+        BehaviorState(
+            "freq",
+            "s",
+            metadata={
+                "identities": {
+                    "tool_call/b": valid,
+                    "short": [1, 2],
+                    "bad-time": [1, 0, 0, 1, [], {"n": "never"}],
+                    "naive": [1, 0, 0, 1, [], {"n": "2026-01-01T00:00:00"}],
+                    "no-mapping": [1, 0, 0, 1, [], 5],
+                }
+            },
+        ),
+    )
     assert await _counts(pattern, store, _tool("c", 1)) == [1]
-    index = await store.get(key)
-    assert index is not None
-    entries: Any = index.metadata["identities"]
-    identities = [entry[0] for entry in entries]
-    assert identities[0] == "b"
-    assert identities[1].startswith("tool_call/c#")
+    state = await store.get(key)
+    assert state is not None
+    assert sorted(_tracked(state))[0] == "tool_call/b"
+    assert sorted(_tracked(state))[1].startswith("tool_call/c#")
+    assert len(_tracked(state)) == 2
+    assert _tracked(state)["tool_call/b"].cooldowns == {"n": at(9)}
 
 
 async def test_frequency_state_stays_bounded_under_sustained_high_cardinality() -> None:
@@ -155,6 +199,7 @@ async def test_frequency_state_stays_bounded_under_sustained_high_cardinality() 
         patterns=[pattern],
         state_store=store,
     )
+    sizes = []
     for batch in range(20):
         events = [
             BehaviorEvent.tool_call(
@@ -163,21 +208,129 @@ async def test_frequency_state_stays_bounded_under_sustained_high_cardinality() 
             for i in range(100)
         ]
         await engine.process_many(events)
-        assert _states(store) <= limit + 1
-    assert _states(store) == limit + 1
+        state = await store.get(_state_key("s", "freq"))
+        assert state is not None
+        assert _states(store) == 1
+        assert state.count == len(_tracked(state)) == limit
+        assert len(state.seen_event_ids) <= 256
+        sizes.append(len(state.to_json()))
+    steady = sizes[3:]  # once 256 event IDs are retained for deduplication
+    assert max(steady) - min(steady) < 64, "the stored state does not grow with traffic"
 
 
-async def test_frequency_concurrent_distinct_identities_stay_bounded() -> None:
+async def test_frequency_concurrent_events_are_all_counted() -> None:
     limit = 10
     pattern = FrequencyPattern("freq", frozenset({EventType.TOOL_CALL}), max_identities=limit)
     store = InMemoryBehaviorStateStore()
     engine = BehaviorEngine(
-        policies=[PolicyRule("n", "freq", 2, InterventionType.NUDGE)],
+        policies=[PolicyRule("n", "freq", 2, InterventionType.NUDGE, once_only=True)],
         patterns=[pattern],
         state_store=store,
     )
-    await asyncio.gather(*(engine.process(_tool(f"t{i}", i)) for i in range(300)))
-    assert _states(store) <= limit + 1
+    same = [engine.process(_tool("hot", 0)) for _ in range(50)]
+    distinct = [engine.process(_tool(f"t{i}", i)) for i in range(300)]
+    decisions = await asyncio.gather(*same, *distinct)
+    state = await store.get(_state_key("s", "freq"))
+    assert state is not None
+    assert _states(store) == 1
+    assert state.count == len(_tracked(state)) == limit
+    assert state.event_count == 350, "no concurrent event is lost"
+    hot = [d for d in decisions[:50] if d.intervention.kind is InterventionType.NUDGE]
+    assert len(hot) == 1, "once-only fires exactly once for the shared identity"
+
+
+async def test_frequency_policy_history_is_per_identity() -> None:
+    pattern = FrequencyPattern("freq", frozenset({EventType.TOOL_CALL}), max_identities=4)
+    store = InMemoryBehaviorStateStore()
+    engine = BehaviorEngine(
+        policies=[
+            PolicyRule("once", "freq", 2, InterventionType.NUDGE, once_only=True),
+            PolicyRule("cool", "freq", 3, InterventionType.WARNING, cooldown=timedelta(minutes=5)),
+        ],
+        patterns=[pattern],
+        state_store=store,
+    )
+    decisions = [
+        await engine.process(event)
+        for event in (
+            _tool("a", 0),
+            _tool("a", 1),
+            _tool("b", 2),
+            _tool("b", 3),
+            _tool("a", 4),
+            _tool("a", 5),
+            _tool("a", 400),
+        )
+    ]
+    fired = [d.intervention.policy if d.actionable else None for d in decisions]
+    assert fired == [None, "once", None, "once", "cool", None, "cool"]
+    state = await store.get(_state_key("s", "freq"))
+    assert state is not None
+    restored = BehaviorState.from_dict(state.to_dict())
+    entry = _tracked(restored)[f"tool_call/{_tool('a', 0).identity()}"]
+    assert entry.history == ("once", "cool")
+    assert entry.cooldowns == {"cool": at(400) + timedelta(minutes=5)}
+
+
+async def test_frequency_commit_after_the_identity_was_forgotten() -> None:
+    pattern = FrequencyPattern("freq", frozenset({EventType.TOOL_CALL}), max_identities=1)
+    store = InMemoryBehaviorStateStore()
+    observation = await pattern.observe(_tool("a", 0, event_id="e1"), store)
+    await pattern.observe(_tool("b", 1), store)
+
+    def record(state: BehaviorState) -> BehaviorState:
+        assert state is observation.state
+        return replace(
+            state,
+            intervention_history=("n",),
+            emissions=(*state.emissions, ("e1", "n", 1, "reason")),
+        )
+
+    await pattern.commit(observation, store, record)
+    state = await store.get(_state_key("s", "freq"))
+    assert state is not None
+    assert state.emissions == (("e1", "n", 1, "reason"),), "redeliveries replay the decision"
+    assert set(_tracked(state)) == {f"tool_call/{_tool('b', 0).identity()}"}
+    assert all(not entry.history for entry in _tracked(state).values())
+
+    await store.delete(_state_key("s", "freq"))
+    await pattern.commit(observation, store, record)
+    recreated = await store.get(_state_key("s", "freq"))
+    assert recreated is not None
+    assert (recreated.count, recreated.emissions) == (0, (("e1", "n", 1, "reason"),))
+
+
+class _FailingClaims(InMemoryBehaviorStateStore):
+    """Fails every second update: each event's policy claim, after its observation."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls = 0
+
+    async def update(self, key: str, fn: Any) -> BehaviorState:
+        self.calls += 1
+        if self.calls % 2 == 0:
+            raise StateStoreError("backend unavailable")
+        return await super().update(key, fn)
+
+
+async def test_frequency_recovers_from_failed_policy_claims() -> None:
+    store = _FailingClaims()
+    engine = BehaviorEngine(
+        policies=[PolicyRule("n", "freq", 1, InterventionType.NUDGE)],
+        patterns=[FrequencyPattern("freq", frozenset({EventType.TOOL_CALL}), max_identities=2)],
+        state_store=store,
+    )
+    for i, name in enumerate("abcab"):
+        with pytest.raises(StateStoreError):
+            await engine.process(_tool(name, i))
+    state = await store.get(_state_key("s", "freq"))
+    assert state is not None
+    assert state.count == len(_tracked(state)) == 2
+    assert await _tracked_counts(store) == {"a": 1, "b": 1}, "evictions still applied"
+    assert all(not entry.history for entry in _tracked(state).values())
+    assert state.emissions == ()
+    assert _states(store) == 1, "a failed claim leaves no orphaned state"
 
 
 async def test_frequency_retention_is_per_scope_and_released_with_it() -> None:
@@ -192,8 +345,8 @@ async def test_frequency_retention_is_per_scope_and_released_with_it() -> None:
     await engine.process(_tool("a", 1, scope="y"))
     decision = await engine.process(_tool("a", 2, scope="x"))
     assert decision.intervention.kind is InterventionType.NUDGE
-    assert await engine.expire_scope("x") == 2
-    assert _states(store) == 2
+    assert await engine.expire_scope("x") == 1
+    assert _states(store) == 1
 
 
 @pytest.mark.parametrize(

@@ -28,7 +28,8 @@ your application decides when to nudge, escalate, request review, or stop.
 - **LangGraph node guard:** wrap sync or async nodes to evaluate policies before each run,
   with checkpoint replay and interrupts preserved.
 - **Private by default:** tool arguments are redacted before they reach hooks, audit sinks,
-  or telemetry; fingerprints can be keyed with HMAC; events are deep, immutable snapshots.
+  or telemetry; fingerprints can be keyed with HMAC or left out entirely; events are deep,
+  immutable snapshots of plain data.
 - **Temporal patterns:** sliding time and event windows and inactivity detection on event
   time, with bounded per-scope memory.
 - **Customizable:** ABCs for patterns, stores, and sinks; inject every agxai capability,
@@ -148,7 +149,7 @@ minutes), or subclass the `Pattern` ABC.
 | --- | --- |
 | LangChain | Scope, block kinds, sync/async decision hook, formatter, argument privacy, middleware name. |
 | LangGraph | Host-owned routing/checkpoints, node guard, event adapters, BaseStore namespace and TTL. |
-| Privacy | `ArgumentPrivacy`: capture on/off, custom `ArgumentRedactor` or extra sensitive keys, HMAC fingerprint key. |
+| Privacy | `ArgumentPrivacy`: capture on/off, argument-derived identity on/off, custom `ArgumentRedactor` or extra sensitive keys, HMAC fingerprint key. |
 | agxai | Config, registry, identity, plugins, custom capture, store, exporter, attribution, explanation, disclosure and capture policies. |
 | Audit | Async `AuditSink`, in-memory sink, `CompositeAuditSink` fan-out, and `AgxaiAuditSink` for semantic decisions. |
 | Metrics | `OpenTelemetryMetricsSink` counts decisions on any `MeterProvider` (`otel` extra). |

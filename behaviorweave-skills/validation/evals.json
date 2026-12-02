@@ -21,7 +21,7 @@
     "skill": "behaviorweave",
     "prompt": "Our audit sink shows customer emails and API keys from tool arguments.",
     "activate": true,
-    "expected": "Configure ArgumentPrivacy with SensitiveKeyRedactor(extra_keys=...) or capture=False, optionally a fingerprint_key, and pass it as argument_privacy to the middleware and adapters."
+    "expected": "Configure ArgumentPrivacy with SensitiveKeyRedactor(extra_keys=...) or capture=False (with identity=ArgumentIdentity.TOOL_NAME to keep nothing argument-derived), optionally a fingerprint_key from a secret manager, and pass it as argument_privacy to the middleware and adapters."
   },
   {
     "skill": "behaviorweave",

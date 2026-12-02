@@ -2,9 +2,9 @@
 name: behaviorweave-extend
 description: "Implement, test, and review custom BehaviorWeave storage backends, patterns, audit sinks, and argument redactors using async ABCs. Use for distributed PostgreSQL/Redis state, LangGraph BaseStore adapters, atomic updates, custom deterministic detectors, and downstream agxai provider injection. Not for routine middleware configuration; use behaviorweave for that."
 license: Apache-2.0
-compatibility: Python 3.12 through 3.15 with behaviorweave 1.2 or newer 1.x. Contract tests need no pytest-specific API.
+compatibility: Python 3.12 through 3.15 with behaviorweave 1.3 or newer 1.x. Contract tests need no pytest-specific API.
 metadata:
-  version: "1.2.0"
+  version: "1.3.0"
   documentation: "https://behaviorweave.readthedocs.io"
 ---
 

@@ -5,22 +5,44 @@ from __future__ import annotations
 import dataclasses
 import json
 from collections.abc import Iterable, Iterator, Mapping
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
+from decimal import Decimal
+from enum import Enum
 from typing import Any, Self
+from uuid import UUID
+
+# Immutable scalar types accepted inside snapshot fields, besides None.
+_SCALARS = (str, bytes, bool, int, float, Decimal, datetime, date, time, timedelta, UUID, Enum)
+# Exact types returned as they are without further checks, for speed on large snapshots.
+_PLAIN = frozenset({str, int, float, bool, bytes, type(None)})
 
 
 class FrozenMap[V](Mapping[str, V]):
     """Deeply immutable, hashable, picklable mapping used for snapshot fields.
 
-    Nested mappings become ``FrozenMap``s, lists and tuples become tuples, sets become
-    frozensets, and bytearrays become bytes, so no mutable container stays reachable. Other
-    objects are kept by reference; only JSON-compatible values are guaranteed immutable.
+    Keys must be strings. Nested mappings become ``FrozenMap``s, lists and tuples become
+    tuples, sets become frozensets, and bytearrays become bytes; every other value must be
+    ``None`` or an immutable scalar (see `deep_freeze`), so nothing mutable stays reachable.
+
+    Raises:
+        TypeError: If a key is not a string or a value is not supported.
     """
 
     __slots__ = ("_data", "_hash")
 
-    def __init__(self, data: Mapping[str, V] | Iterable[tuple[str, V]] = ()) -> None:
-        self._data: dict[str, V] = {key: deep_freeze(value) for key, value in dict(data).items()}
+    def __init__(
+        self, data: Mapping[str, V] | Iterable[tuple[str, V]] = (), *, _path: str = ""
+    ) -> None:
+        frozen: dict[str, V] = {}
+        for key, value in dict(data).items():
+            if not isinstance(key, str):
+                raise TypeError(
+                    f"{_path or 'mapping'} has a {type(key).__name__} key; keys must be strings"
+                )
+            frozen[key] = (
+                value if type(value) in _PLAIN else deep_freeze(value, f"{_path}[{key!r}]")
+            )
+        self._data = frozen
         self._hash: int | None = None
 
     def __getitem__(self, key: str) -> V:
@@ -52,6 +74,8 @@ class FrozenMap[V](Mapping[str, V]):
 
 
 EMPTY_MAP: FrozenMap[Any] = FrozenMap()
+# Concrete scalar types come first: an isinstance check against the FrozenMap ABC is slower.
+_IMMUTABLE = (*_SCALARS, FrozenMap)
 
 
 def freeze[V](data: Mapping[str, V]) -> FrozenMap[V]:
@@ -61,23 +85,37 @@ def freeze[V](data: Mapping[str, V]) -> FrozenMap[V]:
     return FrozenMap(data) if data else EMPTY_MAP
 
 
-def deep_freeze(value: object) -> Any:
-    """Return an immutable equivalent of ``value`` for the supported container types.
+def deep_freeze(value: object, path: str = "") -> Any:
+    """Return a deeply immutable equivalent of ``value``.
 
-    Mappings become `FrozenMap`, lists and tuples become tuples, sets become frozensets, and
-    bytearrays become bytes, recursively. Every other value is returned unchanged.
+    Mappings with string keys become `FrozenMap`, lists and tuples become tuples, sets become
+    frozensets, and bytearrays become bytes, recursively. ``None`` and immutable scalars
+    (strings, bytes, numbers, ``Decimal``, dates, times, durations, ``UUID``, and enumeration
+    members) are returned unchanged.
+
+    Raises:
+        TypeError: If ``value`` contains any other object. The message names its location and
+            type, never its value.
     """
-    if isinstance(value, FrozenMap | str | bytes | int | float | bool) or value is None:
+    if type(value) in _PLAIN:
         return value
-    if isinstance(value, Mapping):
-        return FrozenMap(value)
     if isinstance(value, list | tuple):
-        return tuple(deep_freeze(item) for item in value)
+        return tuple(
+            item if type(item) in _PLAIN else deep_freeze(item, f"{path}[{index}]")
+            for index, item in enumerate(value)
+        )
+    if isinstance(value, _IMMUTABLE):
+        return value
+    if isinstance(value, dict | Mapping):
+        return FrozenMap(value, _path=path)
     if isinstance(value, set | frozenset):
-        return frozenset(deep_freeze(item) for item in value)
+        return frozenset(deep_freeze(item, f"{path}{{...}}") for item in value)
     if isinstance(value, bytearray):
         return bytes(value)
-    return value
+    raise TypeError(
+        f"{path or 'value'} is a {type(value).__name__}; only JSON-compatible values, "
+        "sets, bytes, and immutable scalars are supported"
+    )
 
 
 def canonical(value: object) -> Any:

@@ -2,9 +2,9 @@
 name: behaviorweave
 description: "Integrate, configure, test, and debug BehaviorWeave in LangChain, LangGraph, Deep Agents, and MCP applications. Use when agents repeat tool calls, loop on nodes, accumulate failures or retries, delegate repeatedly, or hand work back and forth; detect failure bursts in a time window or stalled work; add explicit nudge, escalation, human-review, pause, or stop policies. Also use for agxai provenance audits, middleware halts, thresholds, cooldowns, and once-only rules. Not for model-based behavior classification or generic monitoring. For new storage, pattern, or audit implementations use behaviorweave-extend."
 license: Apache-2.0
-compatibility: Python 3.12 through 3.15 with behaviorweave 1.2 or newer 1.x. Setup checks run offline in the application's environment.
+compatibility: Python 3.12 through 3.15 with behaviorweave 1.3 or newer 1.x. Setup checks run offline in the application's environment.
 metadata:
-  version: "1.2.0"
+  version: "1.3.0"
   documentation: "https://behaviorweave.readthedocs.io"
 ---
 
@@ -60,8 +60,9 @@ applies them; the engine never secretly controls execution.
   backend and hook failures propagate. Never replace them with no-op decisions.
 - **Data boundaries.** Tool arguments are redacted before they are recorded; fingerprints
   hash the originals. Configure `ArgumentPrivacy` (extra keys, custom `ArgumentRedactor`,
-  `capture=False`, `fingerprint_key`) and pass it as `argument_privacy=` to the middleware
-  and adapters. Other metadata is recorded as given.
+  `capture=False`, `identity=ArgumentIdentity.TOOL_NAME`, `fingerprint_key` from a secret
+  manager) and pass it as `argument_privacy=` to the middleware and adapters. Other metadata
+  is recorded as given and must be plain data; never put raw arguments in it.
 - **Command results.** Guidance is appended to the `ToolMessage` inside a tool's `Command`;
   a `Command` without one logs a warning instead.
 - **Routing from a guard.** `on_block` may return `Command(goto=...)`, but static edges still

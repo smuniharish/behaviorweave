@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 from abc import ABC, abstractmethod
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -365,6 +366,34 @@ class PatternContract(_Contract, ABC):
             _check(
                 again.count == first.count,
                 f"a redelivered event changed the count from {first.count} to {again.count}",
+            )
+
+        self._run(scenario)
+
+    def test_commit_records_policy_history_for_the_observation(self) -> None:
+        """History applied through ``commit`` is visible when the event is observed again."""
+
+        async def scenario(pattern: Pattern, store: BehaviorStateStore) -> None:
+            event = self.make_event("contract-scope", 0)
+            observation = await pattern.observe(event, store)
+            emission = (event.event_id, "contract-policy", observation.count, "contract")
+
+            def record(state: BehaviorState) -> BehaviorState:
+                return replace(
+                    state,
+                    intervention_history=(*state.intervention_history, "contract-policy"),
+                    emissions=(*state.emissions, emission),
+                )
+
+            await pattern.commit(observation, store, record)
+            again = await pattern.observe(event, store)
+            _check(
+                "contract-policy" in again.state.intervention_history,
+                "history applied through commit is missing from the next observation",
+            )
+            _check(
+                emission in again.state.emissions,
+                "an emission applied through commit is missing from the next observation",
             )
 
         self._run(scenario)

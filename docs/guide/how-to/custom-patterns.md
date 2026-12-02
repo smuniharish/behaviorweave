@@ -28,6 +28,15 @@ Follow these rules so your pattern composes with the engine's guarantees:
 4. **Scope your key.** Include `event.scope` in the state key so histories never leak
    between scopes.
 5. **Be deterministic.** The same event sequence must always produce the same counts.
+6. **Keep one decision's history in one key.** Stores guarantee atomic updates per key only,
+   so state that must change together across processes belongs in one `BehaviorState`.
+
+When a policy fires, the engine records it through the pattern's
+[`commit()`](../../api/index.md#behaviorweave.Pattern.commit), which by default applies the
+engine's bookkeeping to the state under `observation.state_key`. Override `commit` only when
+the observation's history lives inside a larger state, as `FrequencyPattern` does by keeping
+every identity of a scope in one state. The
+[`PatternContract`](testing.md) suite verifies both methods.
 
 ## Example: consecutive destructive operations
 

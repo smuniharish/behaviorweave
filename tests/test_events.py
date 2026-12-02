@@ -1,4 +1,5 @@
 import json
+import re
 from dataclasses import FrozenInstanceError
 from datetime import UTC, date, datetime, timedelta, tzinfo
 from enum import Enum
@@ -231,6 +232,17 @@ def test_to_dict_and_to_json_are_json_safe() -> None:
     assert BehaviorEvent(EventType.CUSTOM, scope="s").to_dict()["outcome"] is None
 
 
-def test_to_json_never_fails_on_unserializable_metadata() -> None:
-    event = BehaviorEvent(EventType.CUSTOM, scope="s", metadata={"x": object()})
-    assert json.loads(event.to_json())["metadata"]["x"].startswith("<object object")
+@pytest.mark.parametrize(
+    ("metadata", "location"),
+    [
+        ({"x": object()}, "['x'] is a object"),
+        ({"x": [{"y": {"secret-value"}}, bytearray()], "z": [[], {1: 2}]}, "['z'][1] has a int"),
+    ],
+)
+def test_unsupported_metadata_is_rejected_without_its_value(
+    metadata: dict[str, object], location: str
+) -> None:
+    with pytest.raises(EventValidationError, match=re.escape(location)) as excinfo:
+        BehaviorEvent(EventType.CUSTOM, scope="s", metadata=metadata)
+    assert excinfo.value.__cause__ is None
+    assert "secret-value" not in str(excinfo.value)

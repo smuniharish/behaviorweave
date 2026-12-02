@@ -37,9 +37,11 @@ from .patterns import (
 )
 from .policies import PolicyEngine, PolicyRule
 from .privacy import (
+    DEFAULT_EXEMPT_KEYS,
     DEFAULT_SECRET_PATTERNS,
     DEFAULT_SENSITIVE_KEYS,
     REDACTED,
+    ArgumentIdentity,
     ArgumentPrivacy,
     ArgumentRedactor,
     SensitiveKeyRedactor,
@@ -47,9 +49,11 @@ from .privacy import (
 from .state import BehaviorState, BehaviorStateStore, InMemoryBehaviorStateStore
 
 __all__ = [
+    "DEFAULT_EXEMPT_KEYS",
     "DEFAULT_SECRET_PATTERNS",
     "DEFAULT_SENSITIVE_KEYS",
     "REDACTED",
+    "ArgumentIdentity",
     "ArgumentPrivacy",
     "ArgumentRedactor",
     "AuditRecord",

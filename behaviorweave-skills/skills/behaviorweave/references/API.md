@@ -13,9 +13,16 @@
 - `BehaviorEvent.tool_call(name, arguments=None, *, scope=..., privacy=None, ...)` and
   node/outcome, retry, handoff, delegation, and `heartbeat(*, scope, timestamp=None)`
   factories. Events are deeply immutable.
-- `ArgumentPrivacy(*, capture=True, redactor=SensitiveKeyRedactor(), fingerprint_key=None)`;
+- `ArgumentPrivacy(*, capture=True, redactor=SensitiveKeyRedactor(),
+  identity=ArgumentIdentity.DIGEST, fingerprint_key=None)`: `capture` controls recording of
+  redacted arguments; `identity` (`DIGEST` or `TOOL_NAME`) controls whether arguments shape
+  the identity; `fingerprint_key` (bytes, at least 16) makes the digest an HMAC.
   `SensitiveKeyRedactor(sensitive_keys=DEFAULT_SENSITIVE_KEYS, *, extra_keys=(),
-  secret_patterns=DEFAULT_SECRET_PATTERNS, replacement="[REDACTED]")`.
+  exempt_keys=DEFAULT_EXEMPT_KEYS, secret_patterns=DEFAULT_SECRET_PATTERNS,
+  replacement="[REDACTED]")`; keys match case- and punctuation-insensitively, with one plural
+  `s` removed.
+- Event, intervention, and state metadata accept only plain data (string-keyed mappings,
+  sequences, sets, and immutable scalars); other objects raise a typed validation error.
 - Pattern classes: `ConsecutivePattern`, `StreakPattern`, `OscillationPattern`,
   `FrequencyPattern(..., max_identities=256, expire_after=None)`,
   `SlidingWindowPattern(pattern_id, event_types, *, outcomes=frozenset(), duration=None,

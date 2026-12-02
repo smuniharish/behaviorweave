@@ -22,6 +22,7 @@ __all__ = ["BehaviorEngine"]
 
 @dataclass(frozen=True, slots=True)
 class _Candidate:
+    pattern: Pattern
     observation: PatternObservation
     rule: PolicyRule | None
     decision: InterventionDecision
@@ -265,7 +266,7 @@ class BehaviorEngine:
                     rule, decision = self.policy_engine._select(observation)
                 else:
                     rule, decision = self._replay(event, observation)
-                candidates.append(_Candidate(observation, rule, decision))
+                candidates.append(_Candidate(pattern, observation, rule, decision))
 
         chosen = await self._resolve(event, candidates)
         if chosen is None:
@@ -325,22 +326,20 @@ class BehaviorEngine:
             if (
                 candidate.decision.duplicate
                 or rule is None
-                or await self._commit(event, candidate.observation, rule)
+                or await self._commit(event, candidate, rule)
             ):
                 return candidate
             # Another task claimed the policy first; report this one as suppressed.
             fallback = fallback or _suppressed(candidate, event)
         return fallback
 
-    async def _commit(
-        self, event: BehaviorEvent, observation: PatternObservation, rule: PolicyRule
-    ) -> bool:
+    async def _commit(self, event: BehaviorEvent, candidate: _Candidate, rule: PolicyRule) -> bool:
+        observation = candidate.observation
         record = (event.event_id, rule.policy_id, observation.count, observation.reason)
         claimed = False
 
-        def claim(current: BehaviorState | None) -> BehaviorState:
+        def claim(base: BehaviorState) -> BehaviorState:
             nonlocal claimed
-            base = current if current is not None else observation.state
             if _suppression_reason(rule, base, event.timestamp) is not None:
                 claimed = False
                 return base
@@ -359,7 +358,7 @@ class BehaviorEngine:
                 version=base.version + 1,
             )
 
-        await self.store.update(observation.state_key, claim)
+        await candidate.pattern.commit(observation, self.store, claim)
         return claimed
 
 

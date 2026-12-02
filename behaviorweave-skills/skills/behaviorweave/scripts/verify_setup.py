@@ -19,7 +19,7 @@ from typing import Any, TypedDict
 REQUIRED = {
     "langchain": ((1, 5, 2), (2,)),
     "langchain-core": ((1, 8, 5), (2,)),
-    "langgraph": ((1, 2, 24), (2,)),
+    "langgraph": ((1, 2, 25), (2,)),
     "agxai": ((2, 0, 1), (3,)),
 }
 OPTIONAL = ("langchain-openai", "deepagents", "langgraph-swarm", "mcp", "opentelemetry-api")
@@ -63,8 +63,8 @@ def check_environment() -> bool:
     if version is None:
         return report(False, "behaviorweave is not installed: pip install behaviorweave")
     report(
-        (1, 2) <= release(version) < (2,),
-        f"behaviorweave {version} (>=1.2,<2 required by this skill)",
+        (1, 3) <= release(version) < (2,),
+        f"behaviorweave {version} (>=1.3,<2 required by this skill)",
     )
     for distribution, (lowest, below) in REQUIRED.items():
         found = installed(distribution)

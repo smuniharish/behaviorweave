@@ -1,7 +1,11 @@
 import copy
 import pickle
+import re
 from dataclasses import dataclass
+from datetime import UTC, date, datetime, time, timedelta
+from decimal import Decimal
 from typing import Any
+from uuid import UUID
 
 import pytest
 
@@ -10,11 +14,14 @@ from behaviorweave import (
     BehaviorEvent,
     BehaviorState,
     EventType,
+    EventValidationError,
     InMemoryAuditSink,
     Intervention,
     InterventionDecision,
     InterventionType,
+    PolicyConfigurationError,
     PolicyRule,
+    StateStoreError,
 )
 from behaviorweave._util import EMPTY_MAP, FrozenMap, canonical, deep_freeze, freeze
 
@@ -45,8 +52,54 @@ def test_deep_freeze_converts_every_supported_container() -> None:
     assert isinstance(frozen["map"]["deep"], FrozenMap)
     assert frozen["map"]["deep"]["deeper"] == ("x",)
     assert deep_freeze(frozen) is frozen
-    custom = _Point(1, [2])
-    assert deep_freeze(custom) is custom, "custom objects are kept by reference"
+
+
+def test_immutable_scalars_are_kept() -> None:
+    values = [
+        None,
+        "s",
+        b"b",
+        True,
+        1,
+        1.5,
+        Decimal("1.5"),
+        datetime(2026, 1, 1, tzinfo=UTC),
+        date(2026, 1, 1),
+        time(1, 2),
+        timedelta(seconds=1),
+        UUID(int=1),
+        EventType.CUSTOM,
+    ]
+    for value in values:
+        assert deep_freeze(value) is value
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        (_Point(1, [2]), "value is a _Point"),
+        ({"points": [_Point(1, [2])]}, "['points'][0] is a _Point"),
+        ({"a": {"b": object()}}, "['a']['b'] is a object"),
+        ({"a": {1: "x"}}, "['a'] has a int key"),
+        ({"s": {_Point.__name__: [bytearray(), {"deep": [lambda: 1]}]}}, "is a function"),
+    ],
+)
+def test_unsupported_values_are_rejected_with_their_location(value: object, message: str) -> None:
+    with pytest.raises(TypeError, match=re.escape(message)):
+        deep_freeze(value)
+
+
+def test_every_snapshot_boundary_rejects_mutable_objects() -> None:
+    point = {"p": _Point(1, [2])}
+    with pytest.raises(EventValidationError, match="invalid metadata"):
+        BehaviorEvent(EventType.CUSTOM, scope="s", metadata=point)
+    with pytest.raises(PolicyConfigurationError, match="invalid intervention metadata"):
+        Intervention(InterventionType.NUDGE, scope="s", metadata=point)
+    with pytest.raises(StateStoreError, match="invalid state"):
+        BehaviorState(pattern_id="p", scope="s", metadata=point)
+    cooldowns: dict[str, object] = {"n": _Point(1, [2])}
+    with pytest.raises(StateStoreError, match="invalid state"):
+        BehaviorState(pattern_id="p", scope="s", cooldowns=cooldowns)  # pyrefly: ignore[bad-argument-type]
 
 
 def test_frozen_map_is_hashable_copy_safe_and_picklable() -> None:
@@ -69,11 +122,6 @@ def test_freeze_reuses_frozen_and_empty_maps() -> None:
     assert freeze(frozen) is frozen
     assert freeze({}) is EMPTY_MAP
     assert freeze({"a": [1]}) == {"a": (1,)}
-
-
-def test_unhashable_custom_values_make_the_map_unhashable() -> None:
-    with pytest.raises(TypeError):
-        hash(FrozenMap({"point": _Point(1, [2])}))
 
 
 def test_canonical_serializes_dataclasses() -> None:

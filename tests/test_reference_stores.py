@@ -17,7 +17,18 @@ from typing import Any
 
 import pytest
 
-from behaviorweave import BehaviorState, BehaviorStateStore, StateStoreError
+from behaviorweave import (
+    BehaviorEngine,
+    BehaviorEvent,
+    BehaviorState,
+    BehaviorStateStore,
+    EventType,
+    FrequencyPattern,
+    InterventionType,
+    PolicyRule,
+    StateStoreError,
+)
+from behaviorweave.patterns import _state_key, _tracked
 from behaviorweave.testing import BehaviorStateStoreContract
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
@@ -134,6 +145,67 @@ def test_independent_clients_serialize_updates(factory: Any) -> None:
             stored = await first.get("replica-race")
             assert stored is not None
             assert stored.count == 32
+        finally:
+            await first.close()
+            await second.close()
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [pytest.param(_postgres, marks=needs_postgres), pytest.param(_redis, marks=needs_redis)],
+)
+def test_frequency_is_consistent_across_application_instances(factory: Any) -> None:
+    """Two engines with their own clients share one backend, as separate processes would."""
+    from support import at
+
+    limit = 8
+
+    def engine(store: BehaviorStateStore) -> BehaviorEngine:
+        return BehaviorEngine(
+            policies=[PolicyRule("once", "freq", 3, InterventionType.NUDGE, once_only=True)],
+            patterns=[
+                FrequencyPattern("freq", frozenset({EventType.TOOL_CALL}), max_identities=limit)
+            ],
+            state_store=store,
+        )
+
+    def call(name: str, seconds: float, event_id: str) -> BehaviorEvent:
+        return BehaviorEvent.tool_call(
+            name, scope="shared", timestamp=at(seconds), event_id=event_id
+        )
+
+    async def scenario() -> None:
+        first, second = await factory(), await factory()
+        try:
+            engines = (engine(first), engine(second))
+            hot = [call("hot", 100, f"hot-{i}") for i in range(40)]  # identical timestamps
+            distinct = [call(f"t{i}", 50 - i % 7, f"t-{i}") for i in range(60)]  # out of order
+            work = [engines[i % 2].process(event) for i, event in enumerate(hot + distinct)]
+            work += [engines[1].process(event) for event in hot[:10]]  # duplicate delivery
+            decisions = await asyncio.gather(*work)
+            state = await first.get(_state_key("shared", "freq"))
+            assert state is not None
+            tracked = _tracked(state)
+            assert state.count == len(tracked) == limit
+            assert state.event_count == 100, "every distinct event is counted exactly once"
+            hot_entry = next(e for key, e in tracked.items() if key.startswith("tool_call/hot#"))
+            assert hot_entry.count == 40, "no concurrent increment is lost"
+            assert hot_entry.history == ("once",)
+            assert len([d for d in decisions[:40] if d.actionable]) == 1, "once-only holds"
+
+            # Expiring the scope while both instances keep processing leaves no orphan.
+            late = [call(f"late{i}", 200 + i, f"late-{i}") for i in range(20)]
+            await asyncio.gather(
+                *(engines[i % 2].process(event) for i, event in enumerate(late)),
+                engines[0].expire_scope("shared"),
+            )
+            survivor = await second.get(_state_key("shared", "freq"))
+            if survivor is not None:
+                assert survivor.count == len(_tracked(survivor)) <= limit
+            assert await engines[1].expire_scope("shared") <= 1, "one state per scope at most"
+            assert await first.get(_state_key("shared", "freq")) is None
         finally:
             await first.close()
             await second.close()
